@@ -1,0 +1,27 @@
+name: Unpack tree
+on:
+  push:
+    branches: [main]
+    paths: ['fable-flight-mobile-tree.zip']
+permissions:
+  contents: write
+  actions: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack source tree
+        run: |
+          set -euo pipefail
+          unzip -o fable-flight-mobile-tree.zip
+          rm fable-flight-mobile-tree.zip
+          git config user.name "Sejuo-Kajio"
+          git config user.email "sejuo-kajio@users.noreply.github.com"
+          git add -A
+          git commit -m "FableFlight v1.0.15: correctifs Mali, démarrage non bloquant"
+          git push
+      - name: Trigger Android build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run android.yml --ref main
