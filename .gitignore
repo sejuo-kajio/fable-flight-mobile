@@ -1,0 +1,6 @@
+/target
+/*.apk
+
+# Assets binaires recuperes en CI depuis la v1.0.14 epinglee (voir .github/fetch-assets.sh)
+/assets/
+/android-apk/res/
