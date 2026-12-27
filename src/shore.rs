@@ -175,10 +175,34 @@ pub struct ShoreGpu {
     bg_jump: Vec<wgpu::BindGroup>,
     bg_resolve: wgpu::BindGroup,
     bg_mips: Vec<wgpu::BindGroup>,
+    /// Metres per texel of the allocated field (`TEXEL`, or twice that on
+    /// the reduced profile, whose field is half the texels across the
+    /// same `HALF`): what the shaders' shore block must carry.
+    pub texel: f32,
+    /// Texels across the allocated field (`N`, or `N / 2` reduced).
+    n: u32,
+    /// Texels across the allocated wide mask (`WIDE_N`, or half reduced).
+    wide_n: u32,
+    /// Metres per wide texel (`WIDE_TEXEL`, or twice that reduced, over
+    /// the same `WIDE_HALF`).
+    wide_texel: f32,
+    /// Jump lengths of the allocated field (`JUMPS`, or halved reduced;
+    /// still 8 stages, which is what the CPU `Shore` counts).
+    jumps: [u32; 8],
 }
 
 impl ShoreGpu {
-    pub fn new(d: &wgpu::Device, q: &wgpu::Queue, mask_fmt: wgpu::TextureFormat) -> Self {
+    /// `reduced`: half the texels across both squares at twice the texel
+    /// size (same `HALF` / `WIDE_HALF`, a quarter of the memory), with
+    /// the jump lengths halved to match.
+    pub fn new(d: &wgpu::Device, q: &wgpu::Queue, mask_fmt: wgpu::TextureFormat, reduced: bool) -> Self {
+        let (n, texel, wide_n, wide_texel, jumps) = if reduced {
+            (1024, 8.0f32, 512, 192.0f32, [32, 16, 8, 4, 2, 1, 1, 1])
+        } else {
+            (N, TEXEL as f32, WIDE_N, WIDE_TEXEL as f32, JUMPS)
+        };
+        debug_assert_eq!(n as f64 * texel as f64 * 0.5, HALF);
+        debug_assert_eq!(wide_n as f64 * wide_texel as f64 * 0.5, WIDE_HALF);
         let m = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shore"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shore.wgsl").into()) });
         let pipe = |e: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: None, module: &m, entry_point: Some(e), compilation_options: Default::default(), cache: None });
         let (p_seed, p_jump, p_resolve, p_mip, p_expose) = (pipe("seed"), pipe("jump"), pipe("resolve"), pipe("mip"), pipe("expose"));
@@ -194,24 +218,24 @@ impl ShoreGpu {
                 view_formats: &[],
             })
         };
-        let tex = |label: &str, fmt, usage, mips| tex_n(label, N, fmt, usage, mips);
+        let tex = |label: &str, fmt, usage, mips| tex_n(label, n, fmt, usage, mips);
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let wide = tex_n("shore wide mask", WIDE_N, mask_fmt, rt, 1).create_view(&Default::default());
+        let wide = tex_n("shore wide mask", wide_n, mask_fmt, rt, 1).create_view(&Default::default());
         let expose = tex_n("shore exposure", EXPOSE_N, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING, 1).create_view(&Default::default());
         let sea = d.create_buffer(&wgpu::BufferDescriptor { label: Some("shore sea"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let mask = tex("shore mask", mask_fmt, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, 1).create_view(&Default::default());
         let field = tex("shore field", wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING, MIPS);
         let view = field.create_view(&Default::default());
         let level = |m: u32| field.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() });
-        let seeds = |l: &str| d.create_buffer(&wgpu::BufferDescriptor { label: Some(l), size: (N * N * 4) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let seeds = |l: &str| d.create_buffer(&wgpu::BufferDescriptor { label: Some(l), size: (n * n * 4) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         let bufs = [seeds("shore seeds a"), seeds("shore seeds b")];
         // shore.wgsl `U`: jump, size, metres per texel, farthest distance kept.
         let ubuf = |step: u32| {
             let b = d.create_buffer(&wgpu::BufferDescriptor { label: Some("shore u"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             let mut bytes = [0u8; 16];
             bytes[0..4].copy_from_slice(&step.to_le_bytes());
-            bytes[4..8].copy_from_slice(&N.to_le_bytes());
-            bytes[8..12].copy_from_slice(&(TEXEL as f32).to_le_bytes());
+            bytes[4..8].copy_from_slice(&n.to_le_bytes());
+            bytes[8..12].copy_from_slice(&texel.to_le_bytes());
             bytes[12..16].copy_from_slice(&MAX_D.to_le_bytes());
             q.write_buffer(&b, 0, &bytes);
             b
@@ -225,7 +249,7 @@ impl ShoreGpu {
             layout: &p_seed.get_bind_group_layout(0),
             entries: &[ent(0, u0.as_entire_binding()), ent(1, wgpu::BindingResource::TextureView(&mask)), ent(3, bufs[0].as_entire_binding())],
         });
-        let bg_jump = JUMPS
+        let bg_jump = jumps
             .iter()
             .enumerate()
             .map(|(i, &s)| {
@@ -242,14 +266,14 @@ impl ShoreGpu {
             layout: &p_resolve.get_bind_group_layout(0),
             entries: &[
                 ent(0, u0.as_entire_binding()),
-                ent(2, bufs[JUMPS.len() % 2].as_entire_binding()),
+                ent(2, bufs[jumps.len() % 2].as_entire_binding()),
                 ent(4, wgpu::BindingResource::TextureView(&level(0))),
                 ent(6, sea.as_entire_binding()),
                 ent(9, wgpu::BindingResource::TextureView(&expose)),
             ],
         });
         // One band of the exposure grid in each jump frame.
-        let bg_expose = (0..JUMPS.len() as u32)
+        let bg_expose = (0..jumps.len() as u32)
             .map(|b| {
                 let u = ubuf(b);
                 d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -273,7 +297,7 @@ impl ShoreGpu {
                 })
             })
             .collect();
-        Self { mask, wide, sea, view, p_seed, p_jump, p_resolve, p_mip, p_expose, bg_expose, bg_seed, bg_jump, bg_resolve, bg_mips }
+        Self { mask, wide, sea, view, p_seed, p_jump, p_resolve, p_mip, p_expose, bg_expose, bg_seed, bg_jump, bg_resolve, bg_mips, texel, n, wide_n, wide_texel, jumps }
     }
 
     /// This frame's compute part of `step` (after the masks are drawn, for
@@ -284,13 +308,13 @@ impl ShoreGpu {
             // Breakers on an open coast: swell always runs in, more with the sea.
             let hopen = (0.45 + 0.6 * ocean[1][1]).min(3.0);
             let mut b = [0u8; 32];
-            let f = [ocean[0][2], ocean[0][3], ocean[1][0], hopen, WIDE_TEXEL as f32];
+            let f = [ocean[0][2], ocean[0][3], ocean[1][0], hopen, self.wide_texel];
             for (i, v) in f.iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
             b[20..24].copy_from_slice(&EXPOSE_N.to_le_bytes());
-            b[24..28].copy_from_slice(&WIDE_N.to_le_bytes());
-            b[28..32].copy_from_slice(&((REACH / WIDE_TEXEL) as f32).to_le_bytes());
+            b[24..28].copy_from_slice(&self.wide_n.to_le_bytes());
+            b[28..32].copy_from_slice(&((REACH / self.wide_texel as f64) as f32).to_le_bytes());
             q.write_buffer(&self.sea, 0, &b);
         }
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("shore"), timestamp_writes: None });
@@ -301,16 +325,16 @@ impl ShoreGpu {
         };
         cp.set_pipeline(p);
         cp.set_bind_group(0, bg, &[]);
-        cp.dispatch_workgroups(N / 8, N / 8, 1);
+        cp.dispatch_workgroups(self.n / 8, self.n / 8, 1);
         if let Step::Jump(i) = step {
             cp.set_pipeline(&self.p_expose);
             cp.set_bind_group(0, &self.bg_expose[i], &[]);
-            cp.dispatch_workgroups(EXPOSE_N.div_ceil(8), (EXPOSE_N / JUMPS.len() as u32).div_ceil(8), 1);
+            cp.dispatch_workgroups(EXPOSE_N.div_ceil(8), (EXPOSE_N / self.jumps.len() as u32).div_ceil(8), 1);
         }
         if let Step::Resolve = step {
             cp.set_pipeline(&self.p_mip);
             for (i, bg) in self.bg_mips.iter().enumerate() {
-                let s = (N >> (i + 1)).max(1);
+                let s = (self.n >> (i + 1)).max(1);
                 cp.set_bind_group(0, bg, &[]);
                 cp.dispatch_workgroups(s.div_ceil(8), s.div_ceil(8), 1);
             }

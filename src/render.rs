@@ -784,6 +784,13 @@ pub struct Renderer {
     /// a GPU that shares the CPU's memory and power (Apple silicon, laptop
     /// chips): the defaults trade a little for speed there
     pub integrated: bool,
+    /// Mali profile: reduced allocations at start-up, and the graphics
+    /// settings may not grow scale/shadows back past the safe caps.
+    mali: bool,
+    logo_on: bool,
+    /// impostor bake deferred to the first rendered frame (Mali): bounds
+    /// waiting for `tree_lib` to bake from.
+    pending_bake: Option<Vec<[f32; 4]>>,
     pub queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
@@ -1169,6 +1176,11 @@ fn paint_texture(device: &wgpu::Device, queue: &wgpu::Queue, paint: Option<&crat
 /// through a slow path (~9 MB/s), and as the allocator keeps its last block
 /// for good, every later upload crawled: ~1 fps over cities. Small blocks
 /// keep BAR1 use close to what is in flight (see also world::UPLOAD_BUDGET).
+// Desktop BAR1 tuning; on Android unified memory those 32-64 MiB blocks
+// only inflate fragmentation against the shared RAM budget.
+#[cfg(target_os = "android")]
+const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::MemoryUsage;
+#[cfg(not(target_os = "android"))]
 const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (32 << 20)..(64 << 20) };
 
 /// Sub-cells per side of a tessellated terrain cell (TN in terrain.wgsl).
@@ -1209,6 +1221,8 @@ const DET_PROC: [[f32; 4]; 16] = [
 /// with full mip chains. Generated on the GPU at start-up (detail.wgsl), then
 /// layers are replaced by photo scans as they finish loading (materials.rs).
 struct GroundMats {
+    /// array side actually allocated (256 on the Mali profile, DET_N else)
+    side: u32,
     alb: wgpu::Texture,
     nrm: wgpu::Texture,
     p_down: wgpu::ComputePipeline,
@@ -1229,12 +1243,12 @@ fn det_run(d: &wgpu::Device, enc: &mut wgpu::CommandEncoder, p: &wgpu::ComputePi
 }
 
 impl GroundMats {
-    fn new(d: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let mips = DET_N.ilog2() + 1;
+    fn new(d: &wgpu::Device, queue: &wgpu::Queue, side: u32) -> Self {
+        let mips = side.ilog2() + 1;
         let mk = |label: &str| {
             d.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: DET_N, height: DET_N, depth_or_array_layers: DET_LAYERS },
+                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: DET_LAYERS },
                 mip_level_count: mips,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -1246,15 +1260,15 @@ impl GroundMats {
         let (alb, nrm) = (mk("ground albedo"), mk("ground normal"));
         // detail.wgsl also needs the arrays' side; the other injected
         // constants (SAMPLES, CS_RES) are harmless here as it never names them.
-        let ov = format!("const SAMPLES = {MSAA}u;\nconst CS_RES = {CS_RES}.0;\nconst N = {DET_N};\n");
+        let ov = format!("const SAMPLES = {MSAA}u;\nconst CS_RES = {CS_RES}.0;\nconst N = {side};\n");
         let m = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("detail"), source: wgpu::ShaderSource::Wgsl(format!("{ov}{}", include_str!("shaders/detail.wgsl")).into()) });
         let pipe = |entry: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &m, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
         let (p_gen, p_nrm, p_down) = (pipe("gen"), pipe("nrm"), pipe("down"));
         let mut enc = d.create_command_encoder(&Default::default());
         let (a0, n0) = (det_level(&alb, 0), det_level(&nrm, 0));
-        det_run(d, &mut enc, &p_gen, &[tex_res(0, &a0)], DET_N);
-        det_run(d, &mut enc, &p_nrm, &[tex_res(1, &a0), tex_res(2, &n0)], DET_N);
-        let g = Self { alb, nrm, p_down, params: DET_PROC, photos: None };
+        det_run(d, &mut enc, &p_gen, &[tex_res(0, &a0)], side);
+        det_run(d, &mut enc, &p_nrm, &[tex_res(1, &a0), tex_res(2, &n0)], side);
+        let g = Self { side, alb, nrm, p_down, params: DET_PROC, photos: None };
         g.mips(d, &mut enc);
         queue.submit([enc.finish()]);
         g
@@ -1265,7 +1279,7 @@ impl GroundMats {
         for t in [&self.alb, &self.nrm] {
             for i in 1..t.mip_level_count() {
                 let (src, dst) = (det_level(t, i - 1), det_level(t, i));
-                det_run(d, enc, &self.p_down, &[tex_res(3, &src), tex_res(4, &dst)], (DET_N >> i).max(1));
+                det_run(d, enc, &self.p_down, &[tex_res(3, &src), tex_res(4, &dst)], (self.side >> i).max(1));
             }
         }
     }
@@ -1279,8 +1293,8 @@ impl GroundMats {
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: l.layer }, aspect: wgpu::TextureAspect::All },
                     data,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(DET_N * 4), rows_per_image: Some(DET_N) },
-                    wgpu::Extent3d { width: DET_N, height: DET_N, depth_or_array_layers: 1 },
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.side * 4), rows_per_image: Some(self.side) },
+                    wgpu::Extent3d { width: self.side, height: self.side, depth_or_array_layers: 1 },
                 );
             }
             self.params[l.layer as usize] = l.params;
@@ -1438,6 +1452,60 @@ fn wait_gpu(d: &wgpu::Device, lost: &std::sync::atomic::AtomicBool, what: &str) 
     Ok(())
 }
 
+/// Start-up error scopes: a validation or out-of-memory error inside a
+/// named block is captured and reported with the block's name, instead of
+/// surfacing later as an invalid resource on an innocent submit (which on
+/// Mali read as a black screen then a dead process). Push before a block,
+/// `check_scope(..).await?` after it.
+fn push_scope(d: &wgpu::Device) -> (wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard) {
+    let oom = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let val = d.push_error_scope(wgpu::ErrorFilter::Validation);
+    (oom, val)
+}
+async fn check_scope(_d: &wgpu::Device, block: &str, scope: (wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard)) -> anyhow::Result<()> {
+    let val = scope.1.pop().await;
+    let oom = scope.0.pop().await;
+    if let Some(e) = oom.or(val) {
+        log::error!("renderer: start-up block '{block}' failed: {e}");
+        anyhow::bail!("renderer: start-up block '{block}' failed: {e}");
+    }
+    log::info!("renderer: start-up block '{block}' ok");
+    Ok(())
+}
+
+/// Present one cleared frame as early as the surface allows, and again
+/// between heavy start-up blocks: the player sees a loading colour instead
+/// of a black screen for the whole init, and a hang/crash after this point
+/// is visibly past surface creation. Best-effort: any surface hiccup is
+/// logged and start-up continues (the real frame path handles it later).
+fn present_clear(surface: &wgpu::Surface, device: &wgpu::Device, queue: &wgpu::Queue, what: &str) {
+    match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+            let view = frame.texture.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("start-up loading clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.02, g: 0.05, b: 0.10, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            queue.submit([enc.finish()]);
+            queue.present(frame);
+            log::info!("renderer: loading frame presented ({what})");
+        }
+        other => log::warn!("renderer: loading frame skipped ({what}): {other:?}"),
+    }
+}
+
 /// The cloud-noise volume as noise3d.wgsl fills it, generated on the CPU: a
 /// phone's start-up queue stays empty this way while its pipelines compile
 /// (1.0.12). The same tiling Perlin-Worley set, eight bits a channel,
@@ -1571,7 +1639,9 @@ fn noise_wfbm(p: [f32; 3], f: f32) -> f32 {
 
 impl Renderer {
     pub async fn new(window: Arc<winit::window::Window>, vsync: bool, prof: &StartupProfile) -> anyhow::Result<Self> {
+        log::info!("renderer: creating wgpu instance");
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        log::info!("renderer: creating surface from window {:?}", window.inner_size());
         let surface = instance.create_surface(window.clone())?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: Some(&surface), ..Default::default() })
@@ -1581,10 +1651,11 @@ impl Renderer {
         // Mali (e.g. Mali-G57 on Dimensity tablets): shader compilation is
         // slow and the Adreno start-up ladder only reached this reduced
         // profile after failed full attempts. Start reduced at once.
+        let mali = info.name.contains("Mali");
         let mali_reduced;
-        let prof = if info.name.contains("Mali") {
-            log::warn!("renderer: Mali GPU detected; starting on the reduced profile (clouds/fx/ao/taa off, scale 0.4)");
-            mali_reduced = StartupProfile { scale: prof.scale.min(0.4), clouds: false, cloud_shadows: false, fx: false, ao: false, taa: false, logo: prof.logo };
+        let prof = if mali {
+            log::warn!("renderer: Mali GPU detected; starting on the reduced profile (clouds/fx/ao/taa/logo off, scale 0.30, reduced allocations)");
+            mali_reduced = StartupProfile { scale: prof.scale.min(0.30), clouds: false, cloud_shadows: false, fx: false, ao: false, taa: false, logo: false };
             &mali_reduced
         } else {
             prof
@@ -1607,9 +1678,12 @@ impl Renderer {
         // flag lets the start-up name the pipeline the loss landed on.
         let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         *LOST_PIPELINE.lock().unwrap() = None;
-        device.on_uncaptured_error(std::sync::Arc::new(|e| {
-            log::error!("wgpu: {e}");
-            eprintln!("wgpu: {e}");
+        device.on_uncaptured_error(std::sync::Arc::new({
+            let lost = lost.clone();
+            move |e| {
+                log::error!("wgpu uncaptured error: {e}");
+                lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }));
         device.set_device_lost_callback({
             let lost = lost.clone();
@@ -1622,10 +1696,21 @@ impl Renderer {
         let size = window.inner_size();
         let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).ok_or_else(|| anyhow::anyhow!("surface unsupported"))?;
         let caps = surface.get_capabilities(&adapter);
-        config.format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
-        config.present_mode = if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        config.format = caps.formats.iter().copied().find(|f| !f.is_srgb())
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| anyhow::anyhow!("surface exposes no formats"))?;
+        config.present_mode = if vsync && caps.present_modes.contains(&wgpu::PresentMode::AutoVsync) {
+            wgpu::PresentMode::AutoVsync
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
+        };
         surface.configure(&device, &config);
         log::info!("renderer: surface configured ({}x{}, {:?})", config.width, config.height, config.format);
+        // First present before any heavy allocation: loading colour, not black.
+        present_clear(&surface, &device, &queue, "surface ready");
+        let scope = push_scope(&device);
 
         let d = &device;
         let common = include_str!("shaders/common.wgsl");
@@ -1706,9 +1791,12 @@ impl Renderer {
         let lut_ms = view(&make_tex(d, "ms", 32, 32, 1, 1, HDR, lut));
         let lut_sky = view(&make_tex(d, "sky", 256, 128, 1, 1, HDR, lut));
         let black = view(&make_tex(d, "black", 1, 1, 1, 1, HDR, rt));
+        // Cloud shadows off (Mali profile): 1x1 dummies, not 16 MiB of maps
+        // nobody draws into (lookups are gated by cs[4].w in the shaders).
+        let cs_res = if prof.cloud_shadows { CS_RES } else { 1 };
         let cs_tex = d.create_texture(&wgpu::TextureDescriptor {
             label: Some("cloud shadow"),
-            size: wgpu::Extent3d { width: CS_RES, height: CS_RES, depth_or_array_layers: 6 },
+            size: wgpu::Extent3d { width: cs_res, height: cs_res, depth_or_array_layers: 6 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1723,7 +1811,7 @@ impl Renderer {
         // What lookups read: the two cascades cross-faded between the last two maps.
         let cs_mix_tex = d.create_texture(&wgpu::TextureDescriptor {
             label: Some("cloud shadow mix"),
-            size: wgpu::Extent3d { width: CS_RES, height: CS_RES, depth_or_array_layers: 2 },
+            size: wgpu::Extent3d { width: cs_res, height: cs_res, depth_or_array_layers: 2 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1738,7 +1826,8 @@ impl Renderer {
         // No cloud shadow (all zeros) for the passes that draw it or run before it.
         let no_cs = make_tex(d, "no cloud shadow", 1, 1, 1, 1, CS_FMT, rt).create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let arr = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let (shadow_all, shadow) = make_shadow(d, SHADOW_RES);
+        let shadow_res = if mali { 512 } else { SHADOW_RES };
+        let (shadow_all, shadow) = make_shadow(d, shadow_res);
         let dummy_depth = arr(&make_tex(d, "dummy depth", 1, 1, 1, 1, DEPTH, rt));
         let vol3 = |label: &str, n: [u32; 3]| {
             d.create_texture(&wgpu::TextureDescriptor {
@@ -1753,13 +1842,15 @@ impl Renderer {
             })
             .create_view(&Default::default())
         };
-        let vol_dens = vol3("smoke density", VOL_N);
-        let vol_light = vol3("smoke light", VOL_N);
+        let vol_n = if prof.fx { VOL_N } else { [1, 1, 1] };
+        let vol_dens = vol3("smoke density", vol_n);
+        let vol_light = vol3("smoke light", vol_n);
         let dummy_vol = vol3("dummy volume", [1, 1, 1]);
-        let noise_tex = make_tex(d, "noise3d", 128, 128, 128, 1, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let noise_n = if prof.clouds { 128 } else { 1 };
+        let noise_tex = make_tex(d, "noise3d", noise_n, noise_n, noise_n, 1, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let noise = view(&noise_tex);
         #[cfg(target_os = "android")]
-        {
+        if prof.clouds {
             // The phone path (1.0.12): the volume is generated on the CPU, so
             // the start-up queue stays empty while the pipelines compile.
             let v = cloud_noise_cpu();
@@ -1772,7 +1863,7 @@ impl Renderer {
             log::info!("renderer: cloud-noise volume uploaded ({} KB, CPU-generated)", v.len() / 1024);
         }
         #[cfg(not(target_os = "android"))]
-        {
+        if prof.clouds {
             // The cloud-noise volume is filled as a 2D array (layer = z) and
             // copied into the 3D texture: textureStore to a
             // texture_storage_3d — the only 3D storage write in the engine —
@@ -1814,12 +1905,17 @@ impl Renderer {
         wait_gpu(d, &lost, "noise upload")?;
         log::info!("renderer: noise upload completed");
         let ocean = crate::ocean::OceanGpu::new(d, &queue);
-        let shore = crate::shore::ShoreGpu::new(d, &queue, PHOTO_MASK_FMT);
+        let shore = crate::shore::ShoreGpu::new(d, &queue, PHOTO_MASK_FMT, mali);
         let wave = upload_mips(d, &queue, "wave", 256, wgpu::TextureFormat::Rgba8Unorm, 4, &crate::sources::mip_chain(wave_texture(), 256, 4));
-        let ground_mats = GroundMats::new(d, &queue);
+        // Ground materials at quarter side on Mali (9 MiB, not 36): the
+        // photo scans are 512-wide, so they stay off on this profile.
+        let ground_mats = GroundMats::new(d, &queue, if mali { 256 } else { DET_N });
         wait_gpu(d, &lost, "ground materials")?;
         log::info!("renderer: ground materials completed");
         log::info!("renderer: noise, ocean, shore, wave and ground materials up");
+        check_scope(d, "shared resources (noise/ocean/shore/ground/shadow)", scope).await?;
+        present_clear(&surface, &device, &queue, "shared resources up");
+        let scope = push_scope(d);
         let (det_alb, det_nrm) = ground_mats.views();
         let s_detail = sampler(wgpu::AddressMode::Repeat, 8, false);
 
@@ -1851,8 +1947,9 @@ impl Renderer {
             ],
         });
         // Coverage of the photorealistic 3D tiles, seen from above (tiles3d.rs).
-        let photo_mask = view(&make_tex(d, "photo mask", PHOTO_MASK, PHOTO_MASK, 1, 1, PHOTO_MASK_FMT, rt));
-        log::info!("renderer: photo mask {PHOTO_MASK}x{PHOTO_MASK} ({} MB)", PHOTO_MASK as u64 * PHOTO_MASK as u64 * 8 / (1024 * 1024));
+        let photo_mask_n = if mali { 512 } else { PHOTO_MASK };
+        let photo_mask = view(&make_tex(d, "photo mask", photo_mask_n, photo_mask_n, 1, 1, PHOTO_MASK_FMT, rt));
+        log::info!("renderer: photo mask {photo_mask_n}x{photo_mask_n} ({} MB)", photo_mask_n as u64 * photo_mask_n as u64 * 8 / (1024 * 1024));
         let light_cover = make_tex(d, "light cover", COVER_N as u32, COVER_N as u32, 1, 1, wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let light_cover_view = view(&light_cover);
         let glow_tex = make_tex(d, "city glow", crate::skyglow::N as u32, crate::skyglow::N as u32, 1, 1, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
@@ -2329,7 +2426,7 @@ impl Renderer {
             p
         };
         let p_tree = geom("tree", Some(&l_tileu), &m_tree, &[vb(72, false, &A_TREEV), vb(36, true, &A_TREE)], 0)?;
-        let imp = crate::impostor::Impostors::new(d, &l0, &l_tileu, &m_tree);
+        let imp = crate::impostor::Impostors::new(d, &l0, &l_tileu, &m_tree, if mali { crate::impostor::Layout::REDUCED } else if cfg!(target_os = "android") { crate::impostor::Layout::MOBILE } else { crate::impostor::Layout::DESKTOP });
         pipe_up(d, &lost, "tree impostors")?;
         let p_tree_near = geom("trees near", Some(&l_tileu), &m_tree, &[vb(72, false, &A_TREEV), vb(36, true, &A_TREE)], 7)?;
         let p_tree_shadow = geom("tree shadow", Some(&l_tileu), &m_tree, &[vb(72, false, &A_TREEV), vb(36, true, &A_TREE)], 1)?;
@@ -2353,6 +2450,9 @@ impl Renderer {
             p
         };
         log::info!("renderer: pipelines built");
+        check_scope(d, "pipelines", scope).await?;
+        present_clear(&surface, &device, &queue, "pipelines up");
+        let scope = push_scope(d);
 
         // ---- per-draw uniform pools
         let pool = |label: &str, n: u64| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: n * UB_ALIGN, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -2400,17 +2500,18 @@ impl Renderer {
 
         // ---- particles
         let psim_ub = d.create_buffer(&wgpu::BufferDescriptor { label: Some("psim"), size: psim_size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let pbuf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("particles"), size: MAX_PARTICLES as u64 * 64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let pbuf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("particles"), size: if prof.fx { MAX_PARTICLES as u64 * 64 } else { 64 * 64 }, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let bg_psim = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &l_psim, entries: &[buf_res(0, &psim_ub, 0), buf_res(1, &pbuf, 0)] });
         let sbuf = |label: &str, size: u64| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let (vol_acc, vol_a, vol_b) = (sbuf("smoke splat", VOL_CELLS * 8), sbuf("smoke blur a", VOL_CELLS * 8), sbuf("smoke blur b", VOL_CELLS * 8));
+        let vol_bytes = if prof.fx { VOL_CELLS * 8 } else { 256 };
+        let (vol_acc, vol_a, vol_b) = (sbuf("smoke splat", vol_bytes), sbuf("smoke blur a", vol_bytes), sbuf("smoke blur b", vol_bytes));
         let bg_vol_a = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &l_vol_a,
             entries: &[buf_res(0, &psim_ub, 0), buf_res(1, &pbuf, 0), buf_res(2, &vol_acc, 0), buf_res(3, &vol_a, 0), buf_res(4, &vol_b, 0), tex_res(5, &vol_dens)],
         });
         let bg_vol_b = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &l_vol_b, entries: &[buf_res(0, &psim_ub, 0), tex_res(6, &vol_dens), tex_res(7, &vol_light)] });
-        let fluid = crate::fluid::FluidGpu::new(d, &l0, common, &vol_acc);
+        let fluid = crate::fluid::FluidGpu::new(d, &l0, common, &vol_acc, prof.fx);
         pipe_up(d, &lost, "fluid")?;
 
         let egui = egui_wgpu::Renderer::new(d, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
@@ -2421,8 +2522,10 @@ impl Renderer {
         // settings) never holds both sets at once on its shared memory.
         let s = prof.scale.clamp(0.1, 1.0);
         let (rw, rh) = (((config.width as f32 * s).round() as u32).max(1), ((config.height as f32 * s).round() as u32).max(1));
-        let targets = Self::make_targets(d, &config, (rw, rh), &l_dres, &l_ao, &l_composite, &l_cloud, &l_cloud_apply, &l_cloud_temporal, &l_post, &l_pdraw, &l_glass, &psim_ub, &pbuf, &black);
+        let targets = Self::make_targets(d, &config, (rw, rh), &l_dres, &l_ao, &l_composite, &l_cloud, &l_cloud_apply, &l_cloud_temporal, &l_post, &l_pdraw, &l_glass, &psim_ub, &pbuf, &black, prof);
         let fluid_t = fluid.draw_targets(d, &targets.depth, rw, rh);
+        check_scope(d, "buffers/fluid/targets", scope).await?;
+        present_clear(&surface, &device, &queue, "targets up");
         // The transmittance and multi-scatter tables depend only on the planet
         // and the haze: bake them now, and again whenever the haze changes.
         let lut_bake = LutBake { p_trans, p_ms, bg_trans: bg0_boot, bg_ms: bg0_ms, trans: lut_trans, ms: lut_ms };
@@ -2439,17 +2542,17 @@ impl Renderer {
         Ok(Self {
             ground_mats,
             casc_ub, bg_casc, bg_tileu, l_dres, l_ao, p_gtao, p_ao_blur, p_dres, p_road, p_field, p_lights, dyn_lights, p_tree, p_tree_near, imp, p_tree_shadow, p_tree_shadow_fixed, p_card, near_buf, p_inst, p_inst_shadow, inst_buf, fall_buf, tree_lib: None, inst_lib: None,
-            globals_ub, bg0, bg0_pre, bg0_shadow, lut_sky, shadow, shadow_res: SHADOW_RES, bg0_src, scale: s, ao: prof.ao, taa_on: prof.taa, clouds_on: prof.clouds, cloud_shadows_on: prof.cloud_shadows, fx_on: prof.fx, cloud_step: 1.0, l_tile, l_build, l_composite, l_cloud, l_cloud_apply, l_cloud_temporal, l_post, l_pdraw, l_glass,
+            globals_ub, bg0, bg0_pre, bg0_shadow, lut_sky, shadow, shadow_res, bg0_src, scale: s, ao: prof.ao, taa_on: prof.taa, clouds_on: prof.clouds, cloud_shadows_on: prof.cloud_shadows, fx_on: prof.fx, cloud_step: 1.0, l_tile, l_build, l_composite, l_cloud, l_cloud_apply, l_cloud_temporal, l_post, l_pdraw, l_glass,
             tile_ub, l_photo, photo_ub, p_photo, p_photo_mask, p_photo_shadow, p_photo_shadow_fast, l_skin, p_skin, skin_slots, p_water_top, p_lamp_top, photo_mask, photo_mask_dirty: true, light_cover, light_cover_view, glow_tex, build_ub, obj_ub, bg_obj, l_obj, paint_ub, tile_ibuf, tile_nidx,
             p_sky, p_terrain, p_terrain_tess, p_terrain_cells, tess_ibuf, tess_nidx, cell_ibuf, p_build, p_build_whole, p_build_shadow, p_obj, p_obj_shadow, p_obj_solid, p_obj_shadow_solid, p_glass, p_composite, p_cloud, p_cloud_apply, p_cloud_temporal, p_particles, p_taa, p_psim, p_down, p_up, p_final, p_final_taa, p_blit, p_logo,
-            psim_ub, pbuf, bg_psim, phead: 0, p_vol, bg_vol_a, bg_vol_b, vol_acc, fluid, fluid_t, ocean, shore, p_shore_cover, smoke_until: 0.0, parts_until: 0.0, now: 0.0, black, targets, cloud_flip: 0, cloud_hist_ok: false, cshadow, lut_bake, lut_haze: 1.0, taa_flip: 0, taa_hist_ok: false, meshes: Vec::new(), egui, logo_font: crate::logo::find_font(), logo_key: None, surface, config, queue, device, stats: [0.0; 4], headless: false, integrated,
+            psim_ub, pbuf, bg_psim, phead: 0, p_vol, bg_vol_a, bg_vol_b, vol_acc, fluid, fluid_t, ocean, shore, p_shore_cover, smoke_until: 0.0, parts_until: 0.0, now: 0.0, black, targets, cloud_flip: 0, cloud_hist_ok: false, cshadow, lut_bake, lut_haze: 1.0, taa_flip: 0, taa_hist_ok: false, meshes: Vec::new(), egui, logo_font: crate::logo::find_font(), logo_key: None, surface, config, queue, device, stats: [0.0; 4], headless: false, integrated, mali, logo_on: prof.logo, pending_bake: None,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn make_targets(
         d: &wgpu::Device, config: &wgpu::SurfaceConfiguration, (w, h): (u32, u32), l_dres: &wgpu::BindGroupLayout, l_ao: &wgpu::BindGroupLayout, l_composite: &wgpu::BindGroupLayout, l_cloud: &wgpu::BindGroupLayout, l_cloud_apply: &wgpu::BindGroupLayout, l_cloud_temporal: &wgpu::BindGroupLayout,
-        l_post: &wgpu::BindGroupLayout, l_pdraw: &wgpu::BindGroupLayout, l_glass: &wgpu::BindGroupLayout, psim_ub: &wgpu::Buffer, pbuf: &wgpu::Buffer, black: &wgpu::TextureView,
+        l_post: &wgpu::BindGroupLayout, l_pdraw: &wgpu::BindGroupLayout, l_glass: &wgpu::BindGroupLayout, psim_ub: &wgpu::Buffer, pbuf: &wgpu::Buffer, black: &wgpu::TextureView, prof: &StartupProfile,
     ) -> Targets {
         // Everything is drawn at the render resolution (w, h); the tonemap
         // scales it to the window's, where the UI goes on top.
@@ -2458,15 +2561,19 @@ impl Renderer {
         let ms = |label: &str, f| view(&make_tex_ms(d, label, w, h, 1, 1, f, rt, MSAA));
         let (color_ms, aux_ms, amb_ms, depth_ms) = (ms("color ms", HDR), ms("aux ms", HDR), ms("amb ms", AMB), ms("depth ms", DEPTH));
         let amb = view(&make_tex(d, "amb", w, h, 1, 1, AMB, rt));
-        let ao_raw = view(&make_tex(d, "ao raw", w, h, 1, 1, AMB, rt));
-        let ao = view(&make_tex(d, "ao", w, h, 1, 1, AMB, rt));
+        // Effects off at start-up (Mali profile) get 1x1 targets: their
+        // passes are no-ops or guarded, and the composite reads a cleared
+        // 1x1 AO as "no occlusion" exactly as the guarded clear does.
+        let (aw, ah) = if prof.ao { (w, h) } else { (1, 1) };
+        let ao_raw = view(&make_tex(d, "ao raw", aw, ah, 1, 1, AMB, rt));
+        let ao = view(&make_tex(d, "ao", aw, ah, 1, 1, AMB, rt));
         let color = view(&make_tex(d, "color", w, h, 1, 1, HDR, rt));
         let aux = view(&make_tex(d, "aux", w, h, 1, 1, HDR, rt));
         let depth = view(&make_tex(d, "depth", w, h, 1, 1, DEPTH, rt));
         let hdr_tex = make_tex(d, "hdr", w, h, 1, 1, HDR, rt | wgpu::TextureUsages::COPY_SRC);
         let hdr = view(&hdr_tex);
         let scene_tex = make_tex(d, "scene behind glass", w, h, 1, 1, HDR, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-        let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
+        let (cw, ch) = if prof.clouds { ((w / 2).max(1), (h / 2).max(1)) } else { (1, 1) };
         let cloud = view(&make_tex(d, "cloud", cw, ch, 1, 1, HDR, rt));
         let cloud_dist = view(&make_tex(d, "cloud dist", cw, ch, 1, 1, CLOUD_DIST, rt));
         let cloud_hist = [view(&make_tex(d, "cloud hist 0", cw, ch, 1, 1, HDR, rt)), view(&make_tex(d, "cloud hist 1", cw, ch, 1, 1, HDR, rt))];
@@ -2474,9 +2581,11 @@ impl Renderer {
         let bloom: Vec<_> = (0..BLOOM_MIPS).map(|i| bloom_tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: i, mip_level_count: Some(1), ..Default::default() })).collect();
         let ldr_tex = make_tex(d, "ldr", ow, oh, 1, 1, wgpu::TextureFormat::Rgba8Unorm, rt | wgpu::TextureUsages::COPY_SRC);
         let ldr = view(&ldr_tex);
-        let logo_tex = make_tex(d, "logo", ow, oh, 1, 1, wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let (lw, lh) = if prof.logo { (ow, oh) } else { (1, 1) };
+        let logo_tex = make_tex(d, "logo", lw, lh, 1, 1, wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let logo = view(&logo_tex);
-        let taa = [view(&make_tex(d, "taa 0", w, h, 1, 1, HDR, rt)), view(&make_tex(d, "taa 1", w, h, 1, 1, HDR, rt))];
+        let (tw, th) = if prof.taa { (w, h) } else { (1, 1) };
+        let taa = [view(&make_tex(d, "taa 0", tw, th, 1, 1, HDR, rt)), view(&make_tex(d, "taa 1", tw, th, 1, 1, HDR, rt))];
         let bg = |l: &wgpu::BindGroupLayout, e: &[wgpu::BindGroupEntry]| d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: l, entries: e });
         let post = |src: &wgpu::TextureView, bl: &wgpu::TextureView| bg(l_post, &[tex_res(0, src), tex_res(1, bl), tex_res(2, &depth)]);
         Targets {
@@ -2538,13 +2647,22 @@ impl Renderer {
         self.taa_hist_ok = false;
         self.logo_key = None;
         let (w, h) = self.render_size();
-        self.targets = Self::make_targets(&self.device, &self.config, (w, h), &self.l_dres, &self.l_ao, &self.l_composite, &self.l_cloud, &self.l_cloud_apply, &self.l_cloud_temporal, &self.l_post, &self.l_pdraw, &self.l_glass, &self.psim_ub, &self.pbuf, &self.black);
+        let prof = StartupProfile { scale: self.scale, clouds: self.clouds_on, cloud_shadows: self.cloud_shadows_on, fx: self.fx_on, ao: self.ao, taa: self.taa_on, logo: self.logo_on };
+        self.targets = Self::make_targets(&self.device, &self.config, (w, h), &self.l_dres, &self.l_ao, &self.l_composite, &self.l_cloud, &self.l_cloud_apply, &self.l_cloud_temporal, &self.l_post, &self.l_pdraw, &self.l_glass, &self.psim_ub, &self.pbuf, &self.black, &prof);
         self.fluid_t = self.fluid.draw_targets(&self.device, &self.targets.depth, w, h);
     }
 
     /// Render resolution as a share of the window's (graphics settings).
+    /// Metres per shore-field texel on this profile (lib.rs Globals).
+    pub fn shore_texel(&self) -> f32 {
+        self.shore.texel
+    }
+
     pub fn set_scale(&mut self, s: f32) {
-        let s = s.clamp(crate::graphics::SCALE_MIN, crate::graphics::SCALE_MAX);
+        // Mali: a saved graphics.json must not re-grow the targets past the
+        // start-up profile on the first frame (both sets alive at once).
+        let cap = if self.mali { 0.5 } else { crate::graphics::SCALE_MAX };
+        let s = s.clamp(crate::graphics::SCALE_MIN, cap);
         if s != self.scale {
             let old = self.render_size();
             self.scale = s;
@@ -2560,7 +2678,8 @@ impl Renderer {
 
     /// A new sun shadow map of this side (texels).
     pub fn set_shadow_res(&mut self, res: u32) {
-        let res = res.clamp(256, self.device.limits().max_texture_dimension_2d);
+        let cap = if self.mali { 512 } else { self.device.limits().max_texture_dimension_2d };
+        let res = res.clamp(256, cap);
         if res != self.shadow_res {
             let (all, layers) = make_shadow(&self.device, res);
             self.bg0 = self.bg0_src.make(&self.device, &all);
@@ -2680,7 +2799,16 @@ impl Renderer {
     pub fn set_tree_meshes(&mut self, meshes: &[(Vec<TreeVertex>, Vec<u32>)]) {
         let lib = self.mesh_lib(meshes);
         let bounds = crate::impostor::Impostors::bounds(meshes);
-        self.imp.bake(&self.device, &self.queue, &self.bg0, &self.bg_tileu, &lib.vbuf, &lib.ibuf, &lib.ranges, &bounds);
+        if self.mali {
+            // Defer the bake to the first rendered frame: start-up presents
+            // the loading frame first, trees draw without impostors until
+            // then (imp.ready guard), and the bake's transient targets do
+            // not stack on the start-up allocations.
+            log::info!("renderer: impostor bake deferred to first frame (Mali profile)");
+            self.pending_bake = Some(bounds);
+        } else {
+            self.imp.bake(&self.device, &self.queue, &self.bg0, &self.bg_tileu, &lib.vbuf, &lib.ibuf, &lib.ranges, &bounds);
+        }
         self.tree_lib = Some(lib);
     }
     /// Models for instanced solids (cars, rubble, rocks).
@@ -2710,6 +2838,9 @@ impl Renderer {
 
     /// Append particles to the ring buffer (oldest are overwritten).
     pub fn emit(&mut self, ps: &[Particle]) {
+        if !self.fx_on {
+            return; // particle buffer is a dummy on the reduced profile
+        }
         let mut ps = ps;
         let smoky = ps.iter().filter(|p| matches!(p.kind as u32, 0 | 2 | 5 | 7 | 8)).map(|p| p.life).fold(0.0f32, f32::max);
         if smoky > 0.0 {
@@ -2729,7 +2860,9 @@ impl Renderer {
         self.phead = (self.phead + ps.len() as u32) % MAX_PARTICLES;
     }
     pub fn clear_particles(&mut self) {
-        self.queue.write_buffer(&self.pbuf, 0, &vec![0u8; MAX_PARTICLES as usize * 64]);
+        if self.fx_on {
+            self.queue.write_buffer(&self.pbuf, 0, &vec![0u8; MAX_PARTICLES as usize * 64]);
+        }
         self.phead = 0;
         self.smoke_until = 0.0;
         self.parts_until = 0.0;
@@ -2737,10 +2870,21 @@ impl Renderer {
 
     /// Start loading the photo-scanned ground materials (see materials.rs).
     pub fn load_ground_photos(&mut self, fetch: crate::fetch::Fetcher) {
+        if self.ground_mats.side != DET_N {
+            log::info!("renderer: ground photo scans off (reduced ground materials)");
+            return;
+        }
         self.ground_mats.photos = Some(crate::materials::spawn(fetch));
     }
 
     pub fn render(&mut self, mut f: Frame) {
+        if let Some(bounds) = self.pending_bake.take() {
+            if let Some(lib) = &self.tree_lib {
+                log::info!("renderer: baking tree impostors (deferred, first frame)");
+                self.imp.bake(&self.device, &self.queue, &self.bg0, &self.bg_tileu, &lib.vbuf, &lib.ibuf, &lib.ranges, &bounds);
+                log::info!("renderer: impostor bake done");
+            }
+        }
         // The UI's texture changes are taken in whether or not a frame can be
         // drawn: each builds on the one before, so one dropped with a skipped
         // frame (a hidden window on macOS) would leave the next nothing to patch.
@@ -3570,7 +3714,7 @@ impl Renderer {
             let mut rp = enc.begin_render_pass(&pass_desc(&[Some(color_att(&t.ldr, false))], None)).forget_lifetime();
             self.egui.render(&mut rp, jobs, sd);
         }
-        if let Some(scale) = f.logo {
+        if let Some(scale) = f.logo.filter(|_| self.logo_on) {
             let (w, h) = (self.config.width, self.config.height);
             if self.logo_key != Some((w, h, scale.to_bits())) {
                 let m = self.logo_font.as_deref().map(|font| crate::logo::mask(font, w, h, scale)).unwrap_or_else(|| vec![0; (w * h) as usize]);

@@ -115,7 +115,7 @@ const INTEGRATED_SCALE: f32 = 0.75;
 const MOBILE_SCALE: f32 = 0.5;
 /// The app's version, as the APK carries it: start-up state that should not
 /// outlive a release (the GPU pipeline blacklist) is keyed to it.
-pub(crate) const VERSION: &str = "1.0.15";
+pub(crate) const VERSION: &str = "1.0.16";
 /// Where the Android app keeps its files (last_run.log's folder), for state
 /// that should outlive a start-up attempt. None on a desktop, where the
 /// GPU blacklist simply stays in memory for the one run.
@@ -796,7 +796,7 @@ impl GpuBlacklist {
         if let Some(p) = GPU_STATE_DIR.get().and_then(|d| d.as_ref()).map(|d| d.join("gpu_blacklist.txt")) {
             if let Ok(s) = std::fs::read_to_string(&p) {
                 let mut lines = s.lines();
-                if lines.next() == Some(concat!("# ", "1.0.15")) {
+                if lines.next() == Some(concat!("# ", "1.0.16")) {
                     for l in lines {
                         if let Some(f) = match l {
                             "clouds" => Some("clouds"),
@@ -883,17 +883,21 @@ impl Game {
         let mut renderer = None;
         for attempt in 1..=4u32 {
             let mut p = render::StartupProfile::full(gfx.scale);
+            if attempt >= 2 {
+                p.logo = false;
+                p.scale = p.scale.min(0.35);
+            }
             if attempt >= 3 {
                 p.clouds = false;
                 p.cloud_shadows = false;
                 p.fx = false;
-                p.scale = p.scale.min(0.4);
+                p.scale = p.scale.min(0.3);
             }
             if attempt >= 4 {
                 p.ao = false;
                 p.taa = false;
                 p.logo = false;
-                p.scale = p.scale.min(0.35);
+                p.scale = p.scale.min(0.25);
             }
             for f in &blacklist.off {
                 match *f {
@@ -905,7 +909,17 @@ impl Game {
                     _ => p.logo = false,
                 }
             }
-            match pollster::block_on(Renderer::new(window.clone(), gfx.vsync, &p)) {
+            log::info!("Game::new: renderer attempt {attempt}/4 (scale {:.2}, clouds {}, fx {}, ao {}, taa {}, logo {})", p.scale, p.clouds, p.fx, p.ao, p.taa, p.logo);
+            let attempt_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pollster::block_on(Renderer::new(window.clone(), gfx.vsync, &p))
+            }))
+            .unwrap_or_else(|payload| {
+                let msg = payload.downcast_ref::<&str>().map(|m| m.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                Err(anyhow::anyhow!("renderer attempt {attempt} panicked: {msg}"))
+            });
+            match attempt_result {
                 Ok(r) => {
                     let off: Vec<&str> = [
                         (!p.clouds).then_some("clouds"),
@@ -932,7 +946,7 @@ impl Game {
                     if attempt == 4 {
                         return Err(anyhow::anyhow!("the renderer could not start on this GPU: {e}"));
                     }
-                    let minimal = if attempt == 2 { " with the minimal shader set" } else { "" };
+                    let minimal = if attempt >= 2 { " with a more reduced profile" } else { "" };
                     log::error!("Game::new: start-up attempt {attempt} failed ({e}); retrying on a fresh GPU device{minimal}");
                     if let Some(f) = render::lost_feature() {
                         log::warn!("Game::new: the {f} shaders are off for the next attempts (and runs)");
@@ -3865,7 +3879,7 @@ impl Game {
         casc_vp[render::SHORE_SLOT] = sf.build_vp;
         casc_vp[render::SHORE_WIDE_SLOT] = sf.build_vp_wide;
         g.shore_vp = sf.vp;
-        g.shore = [if sf.on { 1.0 } else { 0.0 }, shore::TEXEL as f32, shore::MAX_D, 2.0 * shore::HALF as f32];
+        g.shore = [if sf.on { 1.0 } else { 0.0 }, self.r.shore_texel(), shore::MAX_D, 2.0 * shore::HALF as f32];
         let shore_tiles = if matches!(sf.step, Some(shore::Step::Raster)) { self.world.shore_tiles(cam, sf.build_c) } else { Vec::new() };
         let shore_c = sf.build_c.as_vec3().to_array();
         let fields = if in_menu { Vec::new() } else { self.world.field_draws(cam) };
@@ -5395,15 +5409,29 @@ struct App {
     /// pumping for the whole (long, on Mali) start-up and Android
     /// declares an ANR ("ne repond plus") after a few seconds.
     init_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<Game>>>,
+    /// Kept so a failed start stays on screen (error state) instead of
+    /// quitting silently, and a later surface recreation has the window.
+    window: Option<Arc<Window>>,
+    init_error: Option<String>,
 }
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.game.is_some() || self.init_rx.is_some() {
+        log::info!("resumed: game={} init_pending={} init_error={}", self.game.is_some(), self.init_rx.is_some(), self.init_error.is_some());
+        if self.game.is_some() || self.init_rx.is_some() || self.init_error.is_some() {
             return;
         }
         let attrs = Window::default_attributes().with_title("Fable Flight").with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1));
-        let window = Arc::new(el.create_window(attrs).expect("window"));
+        let window = match el.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                log::error!("resumed: create_window failed: {e}");
+                self.init_error = Some(format!("window creation failed: {e}"));
+                return;
+            }
+        };
+        self.window = Some(window.clone());
+        log::info!("resumed: window inner size {:?}", window.inner_size());
         log::info!("window created; starting Game::new");
         // Game::new is written against a desktop's 8 MB main-thread stack and
         // overflows the glue thread's 2 MB one (it looks like "crashes on
@@ -5415,11 +5443,19 @@ impl ApplicationHandler for App {
         let spawned = std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(move || {
-                let _ = tx.send(Game::new(window, &init_args));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Game::new(window, &init_args)))
+                    .unwrap_or_else(|payload| {
+                        let msg = payload.downcast_ref::<&str>().map(|m| m.to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        log::error!("init worker panicked: {msg}");
+                        Err(anyhow::anyhow!("init worker panicked: {msg}"))
+                    });
+                let _ = tx.send(result);
             });
         if let Err(e) = spawned {
             log::error!("spawning the init thread: {e}");
-            el.exit();
+            self.init_error = Some(format!("spawning the init thread failed: {e}"));
             return;
         }
         // Do NOT block here: the event loop must keep pumping Android
@@ -5429,7 +5465,22 @@ impl ApplicationHandler for App {
         log::info!("Game::new running on the init worker; event loop stays responsive");
     }
 
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        log::warn!("suspended: Android paused the activity (game={} init_pending={})", self.game.is_some(), self.init_rx.is_some());
+    }
+
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if self.game.is_none() {
+            match &event {
+                WindowEvent::CloseRequested => {
+                    log::warn!("close requested during start-up; exiting");
+                    el.exit();
+                }
+                WindowEvent::Resized(s) => log::info!("resized during start-up: {}x{}", s.width, s.height),
+                _ => {}
+            }
+            return;
+        }
         let Some(g) = self.game.as_mut() else { return };
         let consumed = g.egui_state.on_window_event(&g.window, &event).consumed;
         match event {
@@ -5652,7 +5703,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
         if let Some(rx) = &self.init_rx {
             match rx.try_recv() {
                 Ok(Ok(g)) => {
@@ -5661,20 +5712,27 @@ impl ApplicationHandler for App {
                     self.init_rx = None;
                 }
                 Ok(Err(e)) => {
+                    // Stay alive in an error state: quitting silently is
+                    // what looked like "a cesse de fonctionner". The log
+                    // (last_run.log) carries the full cause chain.
                     log::error!("failed to start: {e:#}");
-                    eprintln!("failed to start: {e:#}");
+                    self.init_error = Some(format!("{e:#}"));
                     self.init_rx = None;
-                    el.exit();
-                    return;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // Poll control flow would otherwise spin a whole core
+                    // against the worker and the Mali shader compiler.
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     log::error!("failed to start: the init thread died (see the panic above)");
+                    self.init_error = Some("the init thread died (see last_run.log)".to_string());
                     self.init_rx = None;
-                    el.exit();
-                    return;
                 }
             }
+        }
+        if self.init_error.is_some() && self.game.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if let Some(g) = &self.game {
             g.window.request_redraw();
@@ -5809,7 +5867,7 @@ pub fn main() -> anyhow::Result<()> {
     i18n::set_lang(args.lang.or(settings::Settings::load().lang).unwrap_or_else(i18n::Lang::detect));
     let el = EventLoop::new()?;
     el.set_control_flow(ControlFlow::Poll);
-    el.run_app(&mut App { args, game: None, init_rx: None })?;
+    el.run_app(&mut App { args, game: None, init_rx: None, window: None, init_error: None })?;
     Ok(())
 }
 
@@ -5850,19 +5908,40 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     }
     // env_logger writes to a terminal a phone does not have: send logs to
     // logcat instead (read with `adb logcat -s fablegame`), and mirror them
-    // to last_run.log in the app's external files dir, which a file
-    // manager can reach without root (Android/data/<pkg>/files/).
-    let log_path = app.external_data_path().map(|mut p| {
-        p.push("last_run.log");
-        p
+    // to last_run.log in the app's external files dir
+    // (Android/data/<pkg>/files/). Scoped storage hides Android/data from
+    // the Files app, so also mirror to the app's own media dir
+    // (Android/media/<pkg>/last_run.log): writable without any permission
+    // and visible in Files, which is how the log gets read on the device.
+    let external = app.external_data_path();
+    let log_path = external.as_ref().map(|p| p.join("last_run.log"));
+    // Derive the media mirror from .../Android/data/<pkg>/files: climb to
+    // .../Android, then media/<pkg>/last_run.log, with <pkg> the name of
+    // the folder above files. Any unexpected shape gives None and the
+    // single-file behaviour above is unchanged.
+    let mirror_path = external.as_ref().and_then(|files| {
+        if files.file_name()? != "files" {
+            return None;
+        }
+        let pkg_dir = files.parent()?;
+        let pkg = pkg_dir.file_name()?;
+        let data_dir = pkg_dir.parent()?;
+        if data_dir.file_name()? != "data" {
+            return None;
+        }
+        let android_dir = data_dir.parent()?;
+        if android_dir.file_name()? != "Android" {
+            return None;
+        }
+        Some(android_dir.join("media").join(pkg).join("last_run.log"))
     });
-    android_logging(&log_path);
+    android_logging(&log_path, &mirror_path);
     // The GPU pipeline blacklist (lib.rs GpuBlacklist) lives beside the log.
     GPU_STATE_DIR.set(log_path.as_deref().and_then(|p| p.parent()).map(std::path::Path::to_path_buf)).ok();
     // Panics on the game thread abort the process by default; with a hook,
     // the message and place land in the log before the crash.
     std::panic::set_hook(Box::new(move |info| {
-        let msg = format!("PANIC: {info}");
+        let msg = format!("PANIC: {info}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
         log::error!("{msg}");
         eprintln!("{msg}");
     }));
@@ -5877,7 +5956,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         }
     };
     el.set_control_flow(ControlFlow::Poll);
-    if let Err(e) = el.run_app(&mut App { args, game: None, init_rx: None }) {
+    if let Err(e) = el.run_app(&mut App { args, game: None, init_rx: None, window: None, init_error: None }) {
         log::error!("event loop run: {e}");
     }
     log::info!("android_main: event loop finished");
@@ -5888,9 +5967,11 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     std::process::exit(0);
 }
 
-/// Logcat plus a plain file: a logger that copies each record to both.
+/// Logcat plus plain files: a logger that copies each record to logcat,
+/// the main log file and, when derived, its mirror under Android/media
+/// (the copy the Files app can actually show).
 #[cfg(target_os = "android")]
-fn android_logging(log_path: &Option<std::path::PathBuf>) {
+fn android_logging(log_path: &Option<std::path::PathBuf>, mirror_path: &Option<std::path::PathBuf>) {
     use log::Log;
     /// liblog's __android_log_write, linked straight from the system: no
     /// extra crate for four lines of FFI. The tag is what logcat filters on.
@@ -5916,6 +5997,7 @@ fn android_logging(log_path: &Option<std::path::PathBuf>) {
     struct Both {
         cat: Logcat,
         file: Option<std::sync::Mutex<std::fs::File>>,
+        mirror: Option<std::sync::Mutex<std::fs::File>>,
     }
     impl Log for Both {
         fn enabled(&self, m: &log::Metadata) -> bool {
@@ -5926,20 +6008,38 @@ fn android_logging(log_path: &Option<std::path::PathBuf>) {
                 return;
             }
             self.cat.write(r.level(), &r.args().to_string());
-            if let Some(f) = &self.file {
-                use std::io::Write;
-                let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "[{:?}] {}", r.level(), r.args());
+            // Same record, same format, in both files; flushed every time
+            // and synced on Error so a crash cannot take the last lines
+            // with it, whichever copy gets read afterwards.
+            for slot in [&self.file, &self.mirror] {
+                if let Some(f) = slot {
+                    use std::io::Write;
+                    let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = writeln!(f, "[{:?}] {}", r.level(), r.args());
+                    let _ = f.flush();
+                    if r.level() <= log::Level::Error {
+                        let _ = f.sync_data();
+                    }
+                }
             }
         }
         fn flush(&self) {}
     }
-    let file = log_path.as_ref().and_then(|p| {
-        let _ = std::fs::create_dir_all(p.parent()?);
-        std::fs::File::create(p).ok().map(std::sync::Mutex::new)
-    });
-    let _ = log::set_boxed_logger(Box::new(Both { cat: Logcat, file }));
+    // Open one log location: create its folder, rotate the previous run
+    // to last_run.prev.log (relaunching after a crash must not destroy
+    // the evidence of that crash), then start a fresh file.
+    let open_log = |path: &Option<std::path::PathBuf>| {
+        path.as_ref().and_then(|p| {
+            let _ = std::fs::create_dir_all(p.parent()?);
+            let _ = std::fs::rename(p, p.with_file_name("last_run.prev.log"));
+            std::fs::File::create(p).ok().map(std::sync::Mutex::new)
+        })
+    };
+    let file = open_log(log_path);
+    let mirror = open_log(mirror_path);
+    let _ = log::set_boxed_logger(Box::new(Both { cat: Logcat, file, mirror }));
     log::set_max_level(log::LevelFilter::Info);
-    log::info!("fablegame {} starting, log mirrored to {:?}", VERSION, log_path);
+    log::info!("fablegame {} starting, log mirrored to {:?} and {:?}", VERSION, log_path, mirror_path);
 }
 
 

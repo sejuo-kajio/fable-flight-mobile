@@ -77,6 +77,9 @@ impl Default for Graphics {
     }
 }
 
+#[cfg(target_os = "android")]
+pub const SCALE_MIN: f32 = 0.3;
+#[cfg(not(target_os = "android"))]
 pub const SCALE_MIN: f32 = 0.5;
 pub const SCALE_MAX: f32 = 2.0;
 

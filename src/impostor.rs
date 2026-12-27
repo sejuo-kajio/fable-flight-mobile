@@ -39,6 +39,10 @@ impl Layout {
     /// The layout phones start with (see the struct's comment): a quarter
     /// of the directions, half the pictures' size.
     pub const MOBILE: Layout = Layout { n: 4, cell: 64 };
+    /// The reduced (Mali) layout: the mobile directions at half the
+    /// pictures' size again. The atlas is 128² over 40 layers, about
+    /// 7 MB for both arrays with mips, against the mobile layout's 28 MB.
+    pub const REDUCED: Layout = Layout { n: 4, cell: 32 };
 
     fn size(self) -> u32 {
         self.n * self.cell
@@ -54,7 +58,6 @@ impl Layout {
     }
 }
 
-const LAYOUT: Layout = if cfg!(target_os = "android") { Layout::MOBILE } else { Layout::DESKTOP };
 /// The sizes the shader needs: N, CELL, N*N, unused. Tacked onto the end of
 /// the bounds block (it grows by one vec4, to whole-vec4 alignment).
 const PARAMS: usize = LAYERS as usize + 1;
@@ -104,8 +107,10 @@ struct O { @location(0) a: vec4f, @location(1) n: vec4f };
 "#;
 
 impl Impostors {
-    pub fn new(d: &wgpu::Device, l0: &wgpu::BindGroupLayout, l_tileu: &wgpu::BindGroupLayout, m_tree: &wgpu::ShaderModule) -> Self {
-        let (size, mips) = (LAYOUT.size(), LAYOUT.mips());
+    /// `layout`: the atlas grid to allocate (`Layout::DESKTOP`, `MOBILE`
+    /// or `REDUCED`); it is carried in the bounds block for the shader.
+    pub fn new(d: &wgpu::Device, l0: &wgpu::BindGroupLayout, l_tileu: &wgpu::BindGroupLayout, m_tree: &wgpu::ShaderModule, layout: Layout) -> Self {
+        let (size, mips) = (layout.size(), layout.mips());
         let tex = |label: &str, format| {
             d.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -171,7 +176,7 @@ impl Impostors {
         // allocation for a buffer this small, and a failed mapping is what
         // turned a device under memory pressure into a start-up panic.
         let quad = d.create_buffer(&wgpu::BufferDescriptor { label: Some("impostor quad"), size: 24, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Self { tex_a, tex_n, bounds, bg_bake, bg, p_bake, p_bake_card, p_mip, l_mip, p_draw, quad, ready: false, layout: LAYOUT }
+        Self { tex_a, tex_n, bounds, bg_bake, bg, p_bake, p_bake_card, p_mip, l_mip, p_draw, quad, ready: false, layout }
     }
 
     /// Bounding sphere (centre, radius) of each tree model at full detail:

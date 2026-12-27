@@ -16,17 +16,18 @@ use std::sync::Arc;
 
 /// Simulation grid: cells east, north, up.
 pub const FN: [u32; 3] = [96, 96, 128];
-/// Lighting grid (half resolution).
-const LN: [u32; 3] = [FN[0] / 2, FN[1] / 2, FN[2] / 2];
-const CELLS: u64 = (FN[0] * FN[1] * FN[2]) as u64;
+/// Grid allocated instead when the fluid is disabled (reduced profile):
+/// every texture and buffer is sized on this, so a disabled fluid costs
+/// kilobytes, not the ~74 MiB of the full grid. The pipelines still build
+/// (same bind groups), they are just never dispatched (`compute` and
+/// `splat_coarse` return at once).
+const FN_OFF: [u32; 3] = [4, 4, 4];
 pub const MAX_SRC: usize = 128;
 /// Red-black SOR sweeps per step.
 const SWEEPS: u32 = 10;
 /// Sources are binned per block of 8^3 cells.
 const BLOCKS: [u32; 3] = [FN[0] / 8, FN[1] / 8, FN[2] / 8];
 const N_BLOCKS: usize = (BLOCKS[0] * BLOCKS[1] * BLOCKS[2]) as usize;
-const STAT_GROUPS: u64 = ((LN[0] / 4) * (LN[1] / 4) * (LN[2] / 4)) as u64;
-const STATS_SIZE: u64 = STAT_GROUPS * 48;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Default, Debug)]
@@ -393,44 +394,68 @@ pub struct FluidGpu {
     pub latest: Option<FluidStats>,
     /// the grid holds a live fire
     pub live: bool,
+    /// false on the reduced profile: the allocations are the `FN_OFF`
+    /// grid's, and nothing is ever dispatched or drawn
+    pub enabled: bool,
+    /// lighting workgroups the stats buffer holds (one 48-byte record each)
+    stat_groups: u64,
 }
 
-pub fn shader_prefix() -> String {
+/// `grid`: the allocated grid (`FN`, or `FN_OFF` when disabled); the
+/// shaders size everything (lighting grid, blocks, indices) from it.
+pub fn shader_prefix(grid: [u32; 3]) -> String {
     let v = crate::render::VOL_N;
-    format!("const FNX: u32 = {}u;\nconst FNY: u32 = {}u;\nconst FNZ: u32 = {}u;\nconst VOLNX: u32 = {}u;\nconst VOLNY: u32 = {}u;\nconst VOLNZ: u32 = {}u;\n{}\n", FN[0], FN[1], FN[2], v[0], v[1], v[2], include_str!("shaders/fluid_common.wgsl"))
+    format!("const FNX: u32 = {}u;\nconst FNY: u32 = {}u;\nconst FNZ: u32 = {}u;\nconst VOLNX: u32 = {}u;\nconst VOLNY: u32 = {}u;\nconst VOLNZ: u32 = {}u;\n{}\n", grid[0], grid[1], grid[2], v[0], v[1], v[2], include_str!("shaders/fluid_common.wgsl"))
 }
 
 impl FluidGpu {
     /// `l0`: the globals layout; `common`: the shared shader source.
     /// `coarse_acc`: the scene's coarse smoke volume accumulator (vol.wgsl).
-    pub fn new(d: &wgpu::Device, l0: &wgpu::BindGroupLayout, common: &str, coarse_acc: &wgpu::Buffer) -> Self {
-        let prefix = shader_prefix();
+    /// `enabled`: false allocates the `FN_OFF` grid instead of `FN`
+    /// everywhere below (textures, buffers, shader constants).
+    pub fn new(d: &wgpu::Device, l0: &wgpu::BindGroupLayout, common: &str, coarse_acc: &wgpu::Buffer, enabled: bool) -> Self {
+        let grid = if enabled { FN } else { FN_OFF };
+        // Lighting grid (half resolution), cell count, and the stats
+        // records (one per lighting workgroup of 4^3; at least one, so the
+        // disabled grid's buffers are never zero-sized).
+        let ln = [grid[0] / 2, grid[1] / 2, grid[2] / 2];
+        let cells = (grid[0] * grid[1] * grid[2]) as u64;
+        let stat_groups = (((ln[0] / 4).max(1)) * ((ln[1] / 4).max(1)) * ((ln[2] / 4).max(1))) as u64;
+        let stats_size = stat_groups * 48;
+        let prefix = shader_prefix(grid);
         let m_sim = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid sim"), source: wgpu::ShaderSource::Wgsl(format!("{prefix}\n{}", include_str!("shaders/fluid_sim.wgsl")).into()) });
         let m_draw = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid draw"), source: wgpu::ShaderSource::Wgsl(format!("{common}\n{prefix}\n{}", include_str!("shaders/fluid_draw.wgsl")).into()) });
         let fu_size = std::mem::size_of::<FU>() as u64;
         let ub = d.create_buffer(&wgpu::BufferDescriptor { label: Some("fluid u"), size: fu_size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let src_buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("fluid sources"), size: (MAX_SRC * std::mem::size_of::<GpuSrc>()) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        // One source slot when disabled: the buffer only has to exist for
+        // the bind groups, nothing is ever uploaded.
+        let n_src = if enabled { MAX_SRC } else { 1 };
+        let src_buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("fluid sources"), size: (n_src * std::mem::size_of::<GpuSrc>()) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
         let f16 = wgpu::TextureFormat::Rgba16Float;
         let t3 = |label: &str, n: [u32; 3]| make_tex(d, label, n[0], n[1], n[2], 1, f16, usage);
-        let vel = [t3("fluid vel a", FN), t3("fluid vel b", FN)];
-        let scal = [t3("fluid scal a", FN), t3("fluid scal b", FN), t3("fluid scal c", FN)];
-        let curl = t3("fluid curl", FN);
-        let light = t3("fluid light", LN);
+        let vel = [t3("fluid vel a", grid), t3("fluid vel b", grid)];
+        let scal = [t3("fluid scal a", grid), t3("fluid scal b", grid), t3("fluid scal c", grid)];
+        let curl = t3("fluid curl", grid);
+        let light = t3("fluid light", ln);
         let dummy_s = view(&t3("fluid dummy s", [4, 4, 4]));
         let dummy_w = view(&t3("fluid dummy w", [4, 4, 4]));
-        let t2 = |label: &str| make_tex(d, label, FN[0], FN[1], 1, 1, wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let t2 = |label: &str| make_tex(d, label, grid[0], grid[1], 1, 1, wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let obst = t2("fluid obstacles");
         let trees = t2("fluid trees");
         let sbuf = |label: &str, size: u64, extra: wgpu::BufferUsages| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | extra, mapped_at_creation: false });
-        let pres = sbuf("fluid pressure", CELLS * 4, wgpu::BufferUsages::empty());
-        let rhs = sbuf("fluid rhs", CELLS * 4, wgpu::BufferUsages::empty());
-        let expand = sbuf("fluid expansion", CELLS * 4, wgpu::BufferUsages::empty());
-        let stats = sbuf("fluid stats", STATS_SIZE, wgpu::BufferUsages::COPY_SRC);
-        let flags = sbuf("fluid flags", CELLS * 4, wgpu::BufferUsages::empty());
-        let bin_buf = sbuf("fluid bins", N_BLOCKS as u64 * 16, wgpu::BufferUsages::COPY_DST);
+        let pres = sbuf("fluid pressure", cells * 4, wgpu::BufferUsages::empty());
+        let rhs = sbuf("fluid rhs", cells * 4, wgpu::BufferUsages::empty());
+        let expand = sbuf("fluid expansion", cells * 4, wgpu::BufferUsages::empty());
+        let stats = sbuf("fluid stats", stats_size, wgpu::BufferUsages::COPY_SRC);
+        let flags = sbuf("fluid flags", cells * 4, wgpu::BufferUsages::empty());
+        // Bins per 8^3 block of the allocated grid (one block when
+        // disabled, whose shader `BLOCKS` is 0 and indexes bin 0).
+        let n_blocks = (((grid[0] / 8).max(1)) * ((grid[1] / 8).max(1)) * ((grid[2] / 8).max(1))) as u64;
+        debug_assert!(!enabled || n_blocks == N_BLOCKS as u64);
+        let bin_buf = sbuf("fluid bins", n_blocks * 16, wgpu::BufferUsages::COPY_DST);
         let readback = (0..3)
-            .map(|_| Readback { buf: d.create_buffer(&wgpu::BufferDescriptor { label: Some("fluid readback"), size: STATS_SIZE, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }), state: Arc::new(AtomicU8::new(0)) })
+            .map(|_| Readback { buf: d.create_buffer(&wgpu::BufferDescriptor { label: Some("fluid readback"), size: stats_size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }), state: Arc::new(AtomicU8::new(0)) })
             .collect();
         let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -558,6 +583,8 @@ impl FluidGpu {
             pending: None,
             latest: None,
             live: false,
+            enabled,
+            stat_groups,
         }
     }
 
@@ -565,7 +592,9 @@ impl FluidGpu {
     /// scene depth, so they are remade with the other targets).
     pub fn draw_targets(&self, d: &wgpu::Device, depth: &wgpu::TextureView, w: u32, h: u32) -> FluidTargets {
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+        // Disabled: 1x1 targets (the bind groups still need views); the
+        // march and upsample passes are never run.
+        let (hw, hh) = if self.enabled { (w.div_ceil(2), h.div_ceil(2)) } else { (1, 1) };
         let half = view(&make_tex(d, "fluid half", hw, hh, 1, 1, crate::render::HDR, rt));
         let half_z = view(&make_tex(d, "fluid half z", hw, hh, 1, 1, HALF_Z, rt));
         let dummy = view(&make_tex(d, "fluid dummy 2d", 1, 1, 1, 1, crate::render::HDR, rt));
@@ -590,7 +619,7 @@ impl FluidGpu {
                 let data = r.buf.slice(..).get_mapped_range().expect("mapped");
                 let v: &[[f32; 4]] = bytemuck::cast_slice(&data);
                 let (mut e, mut s, mut tot) = ([0.0f64; 4], [0.0f64; 4], 0.0f64);
-                for k in 0..STAT_GROUPS as usize {
+                for k in 0..self.stat_groups as usize {
                     for c in 0..4 {
                         e[c] += v[k * 3][c] as f64;
                         s[c] += v[k * 3 + 1][c] as f64;
@@ -606,8 +635,13 @@ impl FluidGpu {
         }
     }
 
-    /// Record this frame's simulation work.
+    /// Record this frame's simulation work. A no-op when disabled: the
+    /// frame's `FN`-sized uploads must never reach the `FN_OFF`
+    /// allocations, and `live` stays false so nothing is drawn either.
     pub fn compute(&mut self, q: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, f: &FluidFrame) {
+        if !self.enabled {
+            return;
+        }
         self.live = true;
         q.write_buffer(&self.ub, 0, bytemuck::bytes_of(&f.u));
         if !f.srcs.is_empty() {
@@ -664,16 +698,20 @@ impl FluidGpu {
             let mut cp = enc.begin_compute_pass(&Default::default());
             cp.set_pipeline(&self.p_light);
             cp.set_bind_group(0, &self.bg_light, &[]);
-            cp.dispatch_workgroups(LN[0] / 4, LN[1] / 4, LN[2] / 4);
+            // Lighting grid (FN/2) in workgroups of 4^3.
+            cp.dispatch_workgroups(FN[0] / 8, FN[1] / 8, FN[2] / 8);
         }
         if let Some(k) = self.readback.iter().position(|r| r.state.load(Ordering::Acquire) == 0) {
-            enc.copy_buffer_to_buffer(&self.stats, 0, &self.readback[k].buf, 0, STATS_SIZE);
+            enc.copy_buffer_to_buffer(&self.stats, 0, &self.readback[k].buf, 0, self.stat_groups * 48);
             self.pending = Some(k);
         }
     }
 
     /// Add the smoke to the scene's coarse smoke volume (after it is cleared, before it is smoothed).
     pub fn splat_coarse(&self, enc: &mut wgpu::CommandEncoder) {
+        if !self.enabled {
+            return;
+        }
         let v = crate::render::VOL_N;
         let mut cp = enc.begin_compute_pass(&Default::default());
         cp.set_pipeline(&self.p_coarse);
