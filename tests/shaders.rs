@@ -64,3 +64,22 @@ fn shaders_validate() {
     // plane.wgsl takes the 747 deck's string table: checked in b747::deck's tests.
     assert!(ok, "shader errors above");
 }
+
+/// The reduced start-up profile (Mali) replaces turned-off effects with
+/// the noop module. Every entry point name the renderer or the fluid
+/// asks a noop pipeline for must exist in noop.wgsl: the full-screen
+/// passes ask for "vs_full" even when off, and its absence made 9
+/// pipelines invalid, failed every start-up attempt's validation scope,
+/// and exited the app on a black screen (v1.0.15/v1.0.16 on the Lenovo
+/// tablet). This test parses the noop module and checks the exact set
+/// of names the off-profile paths request.
+#[test]
+fn noop_entry_points_cover_off_profile() {
+    let src = include_str!("../src/shaders/noop.wgsl");
+    assert!(check("noop", src), "noop.wgsl must validate");
+    let module = naga::front::wgsl::parse_str(src).expect("noop.wgsl parses");
+    let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+    for want in ["vs", "vs_full", "fs", "cs"] {
+        assert!(names.contains(&want), "noop.wgsl is missing entry point {want} (has {names:?})");
+    }
+}

@@ -115,7 +115,7 @@ const INTEGRATED_SCALE: f32 = 0.75;
 const MOBILE_SCALE: f32 = 0.5;
 /// The app's version, as the APK carries it: start-up state that should not
 /// outlive a release (the GPU pipeline blacklist) is keyed to it.
-pub(crate) const VERSION: &str = "1.0.16";
+pub(crate) const VERSION: &str = "1.0.17";
 /// Where the Android app keeps its files (last_run.log's folder), for state
 /// that should outlive a start-up attempt. None on a desktop, where the
 /// GPU blacklist simply stays in memory for the one run.
@@ -796,7 +796,7 @@ impl GpuBlacklist {
         if let Some(p) = GPU_STATE_DIR.get().and_then(|d| d.as_ref()).map(|d| d.join("gpu_blacklist.txt")) {
             if let Ok(s) = std::fs::read_to_string(&p) {
                 let mut lines = s.lines();
-                if lines.next() == Some(concat!("# ", "1.0.16")) {
+                if lines.next() == Some(concat!("# ", "1.0.17")) {
                     for l in lines {
                         if let Some(f) = match l {
                             "clouds" => Some("clouds"),
@@ -966,6 +966,13 @@ impl Game {
         }
         let r = renderer.ok_or_else(|| anyhow::anyhow!("the renderer could not start on this GPU"))?;
         log::info!("Game::new: renderer ready");
+        // The renderer's effective scale can be lower than the settings'
+        // (the Mali profile forces 0.30 inside Renderer::new, below the
+        // 0.5 the settings carry). Adopt it, or apply_graphics on the
+        // first frame re-grows every target to 0.5 with both sets alive
+        // at once on shared memory — the exact peak the reduced profile
+        // exists to avoid.
+        gfx.scale = gfx.scale.min(r.scale());
         if r.integrated && !graphics::Graphics::saved() && args.render_scale.is_none() {
             gfx.scale = gfx.scale.min(INTEGRATED_SCALE);
         }
@@ -1085,7 +1092,14 @@ impl Game {
             utc: (args.hour - lon / 15.0).rem_euclid(24.0), doy: args.day.unwrap_or(doy), wx, time: 0.0, real: 0.0, last: Instant::now(), acc: 0.0, wave_off: DVec2::ZERO, shore: shore::Shore::default(), ocean_off: DVec2::ZERO, prev_cam: cam_pos, prev_vp: [[0.0; 4]; 4], gfx, gfx_applied: None, prev_plane: Mat4::IDENTITY, plane_box, lamps,
             frame: 0, fps: 60.0, fps_log: (args.fps_log, Instant::now(), 0, 0.0), paused: false, show_help: false, show_hud: !args.no_hud && prefs.show_hud, goto_open: false, goto_text: String::new(), goto_rx: None,
             status, status_until: 8.0, shots: args.shots.clone(), crash_at: args.crash_at, boost_at: args.boost_at, stage_at: args.stage_at, engines: args.engines, hold: args.hold, gilrs: open_gamepads(), pad: Controls::default(), touch: touchui::Touch::default(), touch_on: touchui::active(), pad_id: None, pad_fixed: Vec::new(), pad_events: Vec::new(), pad_move: None, pad_skip: None, pad_rep: None, pad_home: false, parking_brake: false, cam_home: (cy.to_radians(), cp), rng: crash::Rng(secs.to_bits() | 1),
-            audio: if args.record.is_some() { Some(audio::Audio::offline()) } else if args.mute { None } else { audio::Audio::new() },
+            // Sound must never take the whole start-up down with it: a
+            // panic opening the device means a silent game, not no game.
+            audio: if args.record.is_some() { Some(audio::Audio::offline()) } else if args.mute { None } else {
+                std::panic::catch_unwind(audio::Audio::new).unwrap_or_else(|_| {
+                    log::error!("audio device panicked on open; continuing without sound");
+                    None
+                })
+            },
             record: args.record.clone(), rec_audio: Vec::new(), rec_n: 0, rec_t0: Instant::now(), sound_on: prefs.sound_on, volume: prefs.volume, info_open: false, info_page: menu::Page::Flight, pause_open: false, pause_page: menu::Page::Game, pause_at: args.pause_menu, look_sens: prefs.look_sens, head: cockpit::Head::new(cy.to_radians(), cp), cockpit_fov: args.fov.unwrap_or(prefs.cockpit_fov).clamp(30.0, 90.0), head_live: false, warn: audio::Warn::default(), warn_t: [-10.0; 4],
             g_slow: 1.0, last_bump: 0.0, was_ground: false, prev_vs: 0.0, prev_gear: plane.gear, prev_flaps: plane.flaps, quit: false,
             mode: if args.menu.unwrap_or(true) { Mode::Menu } else { Mode::Fly }, menu, menu_go: args.menu_go, heading: args.heading.to_radians(), destr: destruct::Destruction::new(secs.to_bits()),
@@ -5491,8 +5505,30 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Resized(s) => g.r.resize(s.width, s.height),
             WindowEvent::RedrawRequested => {
-                g.frame();
-                if g.quit {
+                // A panic in the frame loop must not kill the process
+                // silently ("a cesse de fonctionner" with no trace):
+                // catch it, log it, and stay alive in the error state.
+                // The half-panicked Game is leaked, not dropped — its
+                // destructors could panic again or hang on the GPU.
+                let frame_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    g.frame();
+                    g.quit
+                }));
+                let quit = match frame_result {
+                    Ok(q) => q,
+                    Err(payload) => {
+                        let msg = payload.downcast_ref::<&str>().map(|m| m.to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        log::error!("frame panicked: {msg}");
+                        self.init_error = Some(format!("frame panicked: {msg}"));
+                        if let Some(g) = self.game.take() {
+                            std::mem::forget(g);
+                        }
+                        return;
+                    }
+                };
+                if quit {
                     g.keep_settings(true);
                     g.src.google.save();
                     // Worker threads may be mid-download, so the process just
@@ -6093,6 +6129,11 @@ fn needs_xbox_layout(p: &gilrs::Gamepad) -> bool {
 
 /// The gamepads, with any Xbox pad that has no mapping given the standard Xbox one.
 fn open_gamepads() -> Option<gilrs::Gilrs> {
+    // Android is touch-first; gilrs/evdev there is an unneeded native
+    // abort risk during start-up for a control scheme nobody uses.
+    if cfg!(target_os = "android") {
+        return None;
+    }
     // (scripted test runs: a pad someone is holding would steer the aircraft)
     if std::env::var_os("FABLE_NO_PAD").is_some() {
         return None;

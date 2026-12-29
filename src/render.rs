@@ -1735,27 +1735,36 @@ impl Renderer {
         // what killed start-up on 1.0.8: the modules failed to parse, the
         // composite pipeline came back invalid and the driver lost the device.
         let m_comp = module("composite", &format!("{sky}\n{}", include_str!("shaders/composite.wgsl")));
-        let m_cloud = module("clouds", &format!("{sky}\n{}", include_str!("shaders/clouds.wgsl")));
+        // Effects the start-up profile turned off are not assembled at
+        // all: on the reduced Mali profile that was ~400 KB of WGSL
+        // (clouds/ao/taa/particles/vol, common.wgsl repeated in each)
+        // parsed and translated by naga on every attempt for pipelines
+        // that use the noop module anyway. A fresh noop module stands
+        // in; it is a few hundred bytes.
+        let noop_module = |name: &str| d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/noop.wgsl").into()) });
+        let m_cloud = if prof.clouds || prof.cloud_shadows { module("clouds", &format!("{sky}\n{}", include_str!("shaders/clouds.wgsl"))) } else { noop_module("clouds (off)") };
         let m_post = module("post", include_str!("shaders/post.wgsl"));
-        let m_psim = module("psim", include_str!("shaders/particles_sim.wgsl"));
-        let m_pdraw = module("pdraw", include_str!("shaders/particles_draw.wgsl"));
+        let m_psim = if prof.fx { module("psim", include_str!("shaders/particles_sim.wgsl")) } else { noop_module("psim (off)") };
+        let m_pdraw = if prof.fx { module("pdraw", include_str!("shaders/particles_draw.wgsl")) } else { noop_module("pdraw (off)") };
         let m_road = module("roads", include_str!("shaders/roads.wgsl"));
         let m_field = module("airfield", include_str!("shaders/airfield.wgsl"));
         let m_lights = module("lights", include_str!("shaders/lights.wgsl"));
         let m_tree = module("trees", include_str!("shaders/trees.wgsl"));
         let m_inst = module("inst", &format!("{facade}\n{}", include_str!("shaders/inst.wgsl")));
-        let m_vol = module("vol", include_str!("shaders/vol.wgsl"));
-        let m_ao = module("ao", include_str!("shaders/ao.wgsl"));
-        let m_taa = module("taa", include_str!("shaders/taa.wgsl"));
+        let m_vol = if prof.fx { module("vol", include_str!("shaders/vol.wgsl")) } else { noop_module("vol (off)") };
+        let m_ao = if prof.ao { module("ao", include_str!("shaders/ao.wgsl")) } else { noop_module("ao (off)") };
+        let m_taa = if prof.taa { module("taa", include_str!("shaders/taa.wgsl")) } else { noop_module("taa (off)") };
         let m_dres = module_s("resolve", include_str!("shaders/resolve.wgsl"));
         // A pipeline that draws nothing, in place of one whose real shader
         // has killed this GPU before (see StartupProfile): the same layouts
         // and formats, so the frame's passes stay valid — the effect is
-        // simply absent from the frame.
-        let m_noop = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("noop"),
-            source: wgpu::ShaderSource::Wgsl("@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs() {}\n@compute @workgroup_size(4, 4, 1) fn cs() {}".into()),
-        });
+        // simply absent from the frame. noop.wgsl must define every entry
+        // point name asked of it below (vs, vs_full, fs, cs): the
+        // full-screen passes ask for vs_full even when off, and its
+        // absence invalidated 9 pipelines on the Mali profile — every
+        // start-up attempt failed validation and the app exited on a
+        // black screen (v1.0.15/v1.0.16).
+        let m_noop = noop_module("noop");
         log::info!("renderer: {} shader modules assembled", [
             (&m_lut, "lut"), (&m_terrain, "terrain"), (&m_photo, "photo"), (&m_build, "buildings"), (&m_obj, "plane"),
             (&m_comp, "composite"), (&m_cloud, "clouds"), (&m_post, "post"), (&m_psim, "psim"), (&m_pdraw, "pdraw"),
@@ -2075,6 +2084,9 @@ impl Renderer {
 
         // ---- pipelines
         let full = |label: &str, layout: &wgpu::PipelineLayout, m: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| -> anyhow::Result<wgpu::RenderPipeline> {
+            // Named before creation, not only after: if the driver dies
+            // compiling this one, the field log's last line is the culprit.
+            log::info!("renderer: creating pipeline {label} ({vs}/{fs})");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -2200,6 +2212,7 @@ impl Renderer {
         // (the 3D tiles: their ground then casts nothing, sparing the fill of
         // a whole layer of ground per cascade, and walls cast from the back).
         let geom = |label: &str, l1: Option<&wgpu::BindGroupLayout>, m: &wgpu::ShaderModule, buffers: &[Option<wgpu::VertexBufferLayout>], mode: u8| -> anyhow::Result<wgpu::RenderPipeline> {
+            log::info!("renderer: creating pipeline {label} (geom mode {mode})");
             let shadow = mode == 1 || mode == 4 || mode == 10 || mode == 12 || mode == 13;
             let groups = [Some(&l0), l1, Some(&l_casc)];
             let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: if shadow { &groups[..] } else { &groups[..2] }, immediate_size: 0 });
@@ -2658,10 +2671,18 @@ impl Renderer {
         self.shore.texel
     }
 
+    /// The scale the targets actually opened at (the Mali profile may
+    /// have forced it below the settings' value).
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     pub fn set_scale(&mut self, s: f32) {
         // Mali: a saved graphics.json must not re-grow the targets past the
         // start-up profile on the first frame (both sets alive at once).
-        let cap = if self.mali { 0.5 } else { crate::graphics::SCALE_MAX };
+        // The profile opens at 0.30; 0.35 leaves a little headroom for a
+        // deliberate settings change without doubling the pixel count.
+        let cap = if self.mali { 0.35 } else { crate::graphics::SCALE_MAX };
         let s = s.clamp(crate::graphics::SCALE_MIN, cap);
         if s != self.scale {
             let old = self.render_size();
