@@ -2,9 +2,10 @@
 
 Base : sources **v1.0.14** du fork [maxi000q/fable-flight-mobile](https://github.com/maxi000q/fable-flight-mobile) (MIT), lui-même portage natif Android du simulateur open source [FableFlightTeam/FableFlight](https://github.com/FableFlightTeam/FableFlight) (MIT). Merci aux deux projets.
 
-Correctifs de ce build (v1.0.15) :
+Correctifs de ce build (v1.0.17) :
+- **Cause du crash v1.0.15/v1.0.16 trouvée et corrigée** : le module shader « noop » des effets coupés ne définissait pas l'entry point `vs_full` que 9 pipelines plein écran demandaient même effet éteint. Sur le profil Mali réduit, ces 9 pipelines étaient invalides, les 4 tentatives de démarrage échouaient en validation, et l'app sortait sur écran noir. `src/shaders/noop.wgsl` définit maintenant `vs`, `vs_full`, `fs`, `cs`, avec un test qui verrouille la liste. Les modules des effets éteints (nuages/ao/taa/particules/fluid) ne sont plus assemblés ni compilés au démarrage.
 - Démarrage **non bloquant** : le thread d'événements Android n'attend plus la fin de l'initialisation (cause de l'écran noir + « ne répond plus » sur Lenovo Dimensity 6300 / Mali-G57).
-- **Profil Mali réduit d'emblée** (nuages/fx/ao/taa coupés au démarrage, échelle de rendu 0.4).
+- **Profil Mali réduit d'emblée** (nuages/fx/ao/taa/logo coupés au démarrage, échelle de rendu 0.30, allocations réduites, mémoire théorique ~109 Mio avant première frame).
 - Package propre `com.sejuokajio.fableflight`, signature propre générée en CI (jamais la clé publique du fork amont). Conséquence : les mises à jour peuvent exiger une désinstallation tant qu'une clé stable n'est pas stockée en secret.
 - **Assets** : les fichiers binaires (modèles, audio, polices, icône, 78 Mo) ne sont pas committés ici. Le CI les récupère depuis les sources publiques v1.0.14 du fork amont, épinglées par sha256 (`.github/fetch-assets.sh`), et les embarque tels quels. Pour un build local, lance d'abord `bash .github/fetch-assets.sh`.
 - Journal de démarrage conservé : `Android/data/com.sejuokajio.fableflight/files/last_run.log`.
