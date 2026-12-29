@@ -905,11 +905,9 @@ pub struct Renderer {
     /// the same without any discard in the fragment shader (`fs_whole`)
     p_build_whole: wgpu::RenderPipeline,
     p_build_shadow: wgpu::RenderPipeline,
-    p_obj: wgpu::RenderPipeline,
-    p_obj_shadow: wgpu::RenderPipeline,
-    p_obj_solid: wgpu::RenderPipeline,
-    p_obj_shadow_solid: wgpu::RenderPipeline,
-    p_glass: wgpu::RenderPipeline,
+    /// The aircraft pipelines, compiled lazily per kind after the menu
+    /// (see ObjPipes): start-up never compiles the `obj` module.
+    obj: ObjPipes,
     p_composite: wgpu::RenderPipeline,
     p_cloud: wgpu::RenderPipeline,
     p_cloud_apply: wgpu::RenderPipeline,
@@ -1413,11 +1411,17 @@ pub struct StartupProfile {
     /// in v1.0.17; a retry after that loss must not compile its four
     /// variants again.
     pub obj_variants: bool,
+    /// Where start-up state that must survive a process death lives
+    /// (the lazy `obj` compile marker). None on a desktop.
+    pub state_dir: Option<std::path::PathBuf>,
+    /// App version, keying the compile marker: a new release retries a
+    /// part an older one died compiling.
+    pub version: &'static str,
 }
 
 impl StartupProfile {
     pub fn full(scale: f32) -> Self {
-        Self { scale, clouds: true, cloud_shadows: true, fx: true, ao: true, taa: true, logo: true, tier: 0, obj_variants: true }
+        Self { scale, clouds: true, cloud_shadows: true, fx: true, ao: true, taa: true, logo: true, tier: 0, obj_variants: true, state_dir: None, version: "" }
     }
 }
 
@@ -1438,9 +1442,390 @@ pub fn lost_feature() -> Option<&'static str> {
         "gtao" | "ao blur" => "ao",
         "taa" | "final taa" => "taa",
         "logo" => "logo",
-        "obj" | "obj shadow" | "obj solid" | "obj shadow solid" | "glass" => "obj variants",
+        p if p.starts_with("obj") || p.starts_with("glass") => "obj variants",
         _ => return None,
     })
+}
+
+
+/// Which aircraft shader family a draw belongs to (`DrawObj::glow[1]`,
+/// `aircraft::Spec::id`): the 747's flight deck and the Hornet's pit are
+/// their own modules, compiled only when that aircraft is flown. Every
+/// other type shares the base module, whose 747/Hornet entry points are
+/// stubs. Before v1.0.19 all of it was one ~240 KB module compiled at
+/// start-up, and the Mali-G57 driver died compiling it — process gone,
+/// no error, no retry possible (v1.0.18 field log: 24 pipelines up,
+/// then silence on `creating pipeline obj`). Start-up now compiles no
+/// aircraft pipeline at all: the menu shows first, and each kind's
+/// pipelines are created one per frame on the first flight frames,
+/// from pruned modules a fraction of the old size (base ~124 KB,
+/// glass ~64 KB, shadow ~16 KB; deck ~194 KB, pit ~169 KB).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ObjKind {
+    Base,
+    Deck,
+    Pit,
+}
+
+impl ObjKind {
+    fn of(glow_y: f32) -> Self {
+        match (glow_y + 0.5) as u32 {
+            1 => ObjKind::Deck,
+            2 => ObjKind::Pit,
+            _ => ObjKind::Base,
+        }
+    }
+    fn idx(self) -> usize {
+        self as usize
+    }
+    fn name(self) -> &'static str {
+        match self {
+            ObjKind::Base => "base",
+            ObjKind::Deck => "deck",
+            ObjKind::Pit => "pit",
+        }
+    }
+}
+
+/// One aircraft pipeline. `Obj`/`Solid` share the main module, the two
+/// shadow pipelines the tiny shadow module, `Glass` the transparent
+/// module — three separately pruned modules per kind, so no single
+/// compile carries the whole aircraft shader.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ObjSlot {
+    Obj,
+    Solid,
+    Shadow,
+    ShadowSolid,
+    Glass,
+}
+
+impl ObjSlot {
+    fn name(self) -> &'static str {
+        match self {
+            ObjSlot::Obj => "obj",
+            ObjSlot::Solid => "obj solid",
+            ObjSlot::Shadow => "obj shadow",
+            ObjSlot::ShadowSolid => "obj shadow solid",
+            ObjSlot::Glass => "glass",
+        }
+    }
+    fn part(self) -> ObjPart {
+        match self {
+            ObjSlot::Obj | ObjSlot::Solid => ObjPart::Main,
+            ObjSlot::Shadow | ObjSlot::ShadowSolid => ObjPart::Shadow,
+            ObjSlot::Glass => ObjPart::Glass,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ObjPart {
+    Main,
+    Glass,
+    Shadow,
+}
+
+#[derive(Default)]
+struct ObjSet {
+    obj: Option<wgpu::RenderPipeline>,
+    solid: Option<wgpu::RenderPipeline>,
+    shadow: Option<wgpu::RenderPipeline>,
+    shadow_solid: Option<wgpu::RenderPipeline>,
+    glass: Option<wgpu::RenderPipeline>,
+}
+
+impl ObjSet {
+    fn get(&self, slot: ObjSlot) -> Option<&wgpu::RenderPipeline> {
+        match slot {
+            ObjSlot::Obj => self.obj.as_ref(),
+            ObjSlot::Solid => self.solid.as_ref(),
+            ObjSlot::Shadow => self.shadow.as_ref(),
+            ObjSlot::ShadowSolid => self.shadow_solid.as_ref(),
+            ObjSlot::Glass => self.glass.as_ref(),
+        }
+    }
+    fn set(&mut self, slot: ObjSlot, p: wgpu::RenderPipeline) {
+        match slot {
+            ObjSlot::Obj => self.obj = Some(p),
+            ObjSlot::Solid => self.solid = Some(p),
+            ObjSlot::Shadow => self.shadow = Some(p),
+            ObjSlot::ShadowSolid => self.shadow_solid = Some(p),
+            ObjSlot::Glass => self.glass = Some(p),
+        }
+    }
+}
+
+/// The lazily compiled aircraft pipelines and the state that keeps a
+/// compile the driver kills the process on from being retried forever:
+/// before each creation a marker naming the slot is written beside the
+/// log and removed on success, so the next run starts with that slot
+/// blocked (base fallback for deck/pit, no aircraft shadow/glass, or
+/// no aircraft at all if the base itself is the killer) and says so in
+/// the log. The first fresh launch already survives to the menu
+/// because start-up compiles none of this; the marker is the second
+/// line of defence, not the fix.
+struct ObjPipes {
+    sets: [ObjSet; 3],
+    blocked: std::collections::BTreeSet<String>,
+    state_dir: Option<std::path::PathBuf>,
+    version: &'static str,
+    lost: Arc<std::sync::atomic::AtomicBool>,
+    l0: wgpu::BindGroupLayout,
+    l_casc: wgpu::BindGroupLayout,
+}
+
+impl ObjPipes {
+    fn label(kind: ObjKind, slot: ObjSlot) -> String {
+        format!("{} {}", slot.name(), kind.name())
+    }
+    fn marker_path(&self) -> Option<std::path::PathBuf> {
+        self.state_dir.as_ref().map(|d| d.join("obj_compile_pending.txt"))
+    }
+    /// Read a leftover marker from a run the driver killed mid-compile.
+    fn load_blocked(state_dir: &Option<std::path::PathBuf>, version: &str) -> std::collections::BTreeSet<String> {
+        let mut blocked = std::collections::BTreeSet::new();
+        if let Some(p) = state_dir.as_ref().map(|d| d.join("obj_compile_pending.txt")) {
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                let mut lines = s.lines();
+                if lines.next() == Some(version) {
+                    if let Some(label) = lines.next() {
+                        log::warn!("renderer: the previous run died compiling the {label} pipeline; it stays off this run (delete obj_compile_pending.txt to retry)");
+                        blocked.insert(label.to_string());
+                    }
+                }
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        blocked
+    }
+    fn mark_pending(&self, label: &str) {
+        if let Some(p) = self.marker_path() {
+            let _ = std::fs::write(&p, format!("{}\n{label}\n", self.version));
+        }
+    }
+    fn clear_pending(&self) {
+        if let Some(p) = self.marker_path() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    /// The set a draw of `kind` uses: its own once compiled, the base
+    /// set while it is still compiling (or blocked), so a 747/Hornet
+    /// shows with stub displays instead of not showing at all.
+    fn set_for(&self, kind: ObjKind, slot: ObjSlot) -> Option<&wgpu::RenderPipeline> {
+        self.sets[kind.idx()].get(slot).or_else(|| self.sets[ObjKind::Base.idx()].get(slot))
+    }
+}
+
+/// Top-level WGSL items (fn/struct/const/var/bindings) as byte ranges,
+/// with the header before the first one. The shaders are written one
+/// item per column-0 declaration, which is what makes this safe; the
+/// naga tests validate every pruned module this produces.
+fn wgsl_items(src: &str) -> (usize, Vec<(usize, usize)>) {
+    let mut starts = Vec::new();
+    let mut off = 0usize;
+    for line in src.split_inclusive('\n') {
+        let is_item = ["fn ", "@vertex fn ", "@fragment fn ", "struct ", "const ", "var<", "var ", "@group"]
+            .iter()
+            .any(|p| line.starts_with(p));
+        if is_item {
+            starts.push(off);
+        }
+        off += line.len();
+    }
+    let head = starts.first().copied().unwrap_or(src.len());
+    let items = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(src.len())))
+        .collect();
+    (head, items)
+}
+
+fn wgsl_item_name(item: &str) -> Option<&str> {
+    let rest = item
+        .strip_prefix("@vertex fn ")
+        .or_else(|| item.strip_prefix("@fragment fn "))
+        .or_else(|| item.strip_prefix("fn "))
+        .or_else(|| item.strip_prefix("struct "))
+        .or_else(|| item.strip_prefix("const "))?;
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    Some(&rest[..end])
+}
+
+/// Every name an item declares: consts are grouped several to a line
+/// (`const P_FUSE = 1u; const P_WING = 2u; ...`), and registering only
+/// the first pruned the rest out from under the functions using them.
+fn wgsl_item_names(item: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    if let Some(n) = wgsl_item_name(item) {
+        out.push(n);
+    }
+    if item.starts_with("const ") {
+        for part in item.split("; const ").skip(1) {
+            let end = part.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(part.len());
+            if end > 0 {
+                out.push(&part[..end]);
+            }
+        }
+    }
+    out
+}
+
+/// Identifiers a WGSL chunk mentions, comments stripped (a comment
+/// naming `surface` must not keep the whole surface function alive).
+fn wgsl_idents(src: &str) -> std::collections::HashSet<&str> {
+    let mut out = std::collections::HashSet::new();
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        for tok in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if !tok.is_empty() {
+                out.insert(tok);
+            }
+        }
+    }
+    out
+}
+
+/// Keep only the named top-level items reachable from `roots`
+/// (transitively), plus unnamed items (bindings, module vars). This
+/// is the dead-code cut the Mali compiler never got to make: it died
+/// on the unpruned module.
+fn prune_wgsl(src: &str, roots: &[&str]) -> String {
+    let (head, items) = wgsl_items(src);
+    let mut named: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, &(s, e)) in items.iter().enumerate() {
+        for n in wgsl_item_names(&src[s..e]) {
+            named.insert(n, i);
+        }
+    }
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut stack: Vec<&str> = roots.to_vec();
+    // Unnamed items (bindings, module vars) are always kept, so what
+    // they reference is a root too: `Globals`/`Obj`/`Cascade` are
+    // named by no function, only by the binding declarations.
+    for &(s, e) in &items {
+        if wgsl_item_name(&src[s..e]).is_none() {
+            stack.extend(wgsl_idents(&src[s..e]).into_iter().filter(|id| named.contains_key(id)));
+        }
+    }
+    while let Some(name) = stack.pop() {
+        let Some(&i) = named.get(name) else { continue };
+        if !seen.insert(i) {
+            continue;
+        }
+        let (s, e) = items[i];
+        for id in wgsl_idents(&src[s..e]) {
+            if named.contains_key(id) {
+                stack.push(id);
+            }
+        }
+    }
+    let mut out = String::from(&src[..head]);
+    for (i, &(s, e)) in items.iter().enumerate() {
+        if wgsl_item_name(&src[s..e]).is_none() || seen.contains(&i) {
+            out.push_str(&src[s..e]);
+        }
+    }
+    out
+}
+
+/// Replace a function's body with a stub, keeping its signature: the
+/// other aircraft's detail, cut before pruning so its whole call tree
+/// goes with it.
+fn stub_wgsl_fn(src: &str, name: &str, body: &str) -> String {
+    let pat = format!("\nfn {name}(");
+    let Some(at) = src.find(&pat).map(|i| i + 1).or_else(|| src.starts_with(&format!("fn {name}(")).then_some(0)) else {
+        return src.to_string();
+    };
+    let Some(open) = src[at..].find('{').map(|i| at + i) else {
+        return src.to_string();
+    };
+    let mut depth = 0i32;
+    let mut i = open;
+    for c in src[open..].chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += c.len_utf8();
+    }
+    format!("{}{{{body}}}{}", &src[..open], &src[i + 1..])
+}
+
+/// Assemble one pruned aircraft module: pruned `common.wgsl` (only the
+/// lighting/atmosphere functions the aircraft actually calls, ~28 KB
+/// of the 57) plus the pruned aircraft sources for this kind/part.
+/// Sizes are locked by the startup tests against an explicit budget.
+pub(crate) fn obj_module_source(kind: ObjKind, part: ObjPart) -> String {
+    let plane = include_str!("shaders/plane.wgsl");
+    // Stub definitions for the entry points plane.wgsl calls into the
+    // deck/pit files, used by the kinds that do not include them.
+    const STUB_DISPLAY747: &str = "\nfn display747(id: u32, uv: vec2f, px: f32) -> vec3f { return vec3f(0.02); }\n";
+    const STUB_DISPLAY18: &str = "\nfn display18(id: u32, uv: vec2f, px: f32) -> vec3f { return vec3f(0.02); }\n";
+    const STUB_HUD18: &str = "\nfn hud18(in: VOut, px: f32) -> vec4f { return vec4f(0.0); }\n";
+    const STUB_DECK_MIRROR: &str = "\nfn deck_mirror(p0: vec3f, r: vec3f, l: Light, ls: vec3f) -> vec3f { return l.amb * 0.035; }\n";
+    const STUB_PIT_MIRROR: &str = "\nfn pit_mirror(p0: vec3f, r: vec3f, l: Light, ls: vec3f) -> vec3f { return l.amb * 0.035; }\n";
+    // plane.wgsl reads the Hornet pit's floor height (pit18.wgsl).
+    const STUB_FLOOR18: &str = "\nconst FLOOR18 = 0.16;\n";
+    // plane.wgsl prints panel legends through the deck's legend().
+    const STUB_LEGEND: &str = "\nstruct Legend { col: vec3f, a: f32, glow: vec3f, lit: vec3f };\nfn legend(style: u32, s: u32, uv: vec2f, asp: f32, px: f32, seed: f32) -> Legend { return Legend(vec3f(0.0), 0.0, vec3f(0.0), vec3f(0.0)); }\n";
+    let mut src = match kind {
+        ObjKind::Base => format!("{plane}{STUB_DISPLAY747}{STUB_DISPLAY18}{STUB_HUD18}{STUB_DECK_MIRROR}{STUB_PIT_MIRROR}{STUB_FLOOR18}{STUB_LEGEND}"),
+        ObjKind::Deck => format!(
+            "{plane}\n{}\n{}{STUB_DISPLAY18}{STUB_HUD18}{STUB_PIT_MIRROR}{STUB_FLOOR18}",
+            crate::aircraft::b747::deck::strings_wgsl(),
+            include_str!("shaders/deck747.wgsl")
+        ),
+        // The pit prints its labels through the deck's text helpers
+        // (str_at/num_at and the string table); pruning keeps only
+        // those, not the 747 displays.
+        ObjKind::Pit => format!(
+            "{plane}\n{}\n{}\n{}{STUB_DISPLAY747}{STUB_DECK_MIRROR}",
+            crate::aircraft::b747::deck::strings_wgsl(),
+            include_str!("shaders/deck747.wgsl"),
+            include_str!("shaders/pit18.wgsl")
+        ),
+    };
+    if kind != ObjKind::Deck {
+        // The 747's skin/livery/relief, only ever drawn for kind 1.
+        src = stub_wgsl_fn(&src, "skin747", " return f0; ");
+        src = stub_wgsl_fn(&src, "livery747", " return vec3f(0.8); ");
+        src = stub_wgsl_fn(&src, "relief747", " return vec3f(0.0); ");
+    }
+    if kind == ObjKind::Pit {
+        // The pit module carries the deck file for its text helpers;
+        // the 747 panel legends themselves are not drawn on a Hornet.
+        src = stub_wgsl_fn(&src, "legend", " return Legend(vec3f(0.0), 0.0, vec3f(0.0), vec3f(0.0)); ");
+    }
+    let roots: &[&str] = match part {
+        ObjPart::Main => &["vs", "fs", "fs_solid"],
+        ObjPart::Glass => &["vs", "fs_glass"],
+        ObjPart::Shadow => &["vs_shadow", "fs_shadow"],
+    };
+    let pruned = prune_wgsl(&src, roots);
+    let common = include_str!("shaders/common.wgsl");
+    let (_, citems) = wgsl_items(common);
+    let cnamed: std::collections::HashSet<&str> = citems.iter().filter_map(|&(s, e)| wgsl_item_name(&common[s..e])).collect();
+    // Roots: what the aircraft calls, plus what common's own unnamed
+    // items (the group(0) bindings) reference — `Globals` above all,
+    // which no aircraft function names directly.
+    let mut croots: Vec<&str> = wgsl_idents(&pruned).into_iter().filter(|id| cnamed.contains(id)).collect();
+    for &(s, e) in &citems {
+        if wgsl_item_name(&common[s..e]).is_none() {
+            croots.extend(wgsl_idents(&common[s..e]).into_iter().filter(|id| cnamed.contains(id)));
+        }
+    }
+    format!(
+        "const SAMPLES = {MSAA}u;\nconst CS_RES = {CS_RES}.0;\n{}\n{pruned}",
+        prune_wgsl(common, &croots)
+    )
 }
 
 /// Every pipeline start-up creates, numbered across attempts the way the
@@ -1730,7 +2115,7 @@ impl Renderer {
             // later attempt is never the identical start-up replayed.
             let scale_cap = [0.30, 0.25, 0.20, 0.15][(prof.tier.min(3)) as usize];
             log::warn!("renderer: Mali GPU detected; starting on the reduced profile (clouds/fx/ao/taa/logo off, scale {scale_cap:.2}, tier {}, reduced allocations)", prof.tier);
-            mali_reduced = StartupProfile { scale: prof.scale.min(scale_cap), clouds: false, cloud_shadows: false, fx: false, ao: false, taa: false, logo: false, tier: prof.tier, obj_variants: prof.obj_variants };
+            mali_reduced = StartupProfile { scale: prof.scale.min(scale_cap), clouds: false, cloud_shadows: false, fx: false, ao: false, taa: false, logo: false, tier: prof.tier, obj_variants: prof.obj_variants, state_dir: prof.state_dir.clone(), version: prof.version };
             &mali_reduced
         } else {
             prof
@@ -1832,7 +2217,11 @@ impl Renderer {
         let m_photo = module("photo", include_str!("shaders/photo.wgsl"));
         let facade = include_str!("shaders/facade.wgsl");
         let m_build = module("buildings", &format!("{facade}\n{}", include_str!("shaders/buildings.wgsl")));
-        let m_obj = module("plane", &format!("{}\n{}\n{}\n{}", include_str!("shaders/plane.wgsl"), crate::aircraft::b747::deck::strings_wgsl(), include_str!("shaders/deck747.wgsl"), include_str!("shaders/pit18.wgsl")));
+        // No aircraft module is assembled at start-up (v1.0.19): the
+        // ~240 KB `obj` module is what the Mali-G57 driver died
+        // compiling in v1.0.18, killing the process before the menu.
+        // ObjPipes compiles pruned per-kind modules lazily, one
+        // pipeline per flight frame, after the menu has shown.
         let sky = include_str!("shaders/sky.wgsl");
         // composite and trees read G/Cascade from common.wgsl like every
         // shading pass; only resolve is self-contained (SAMPLES alone), so it
@@ -2538,55 +2927,20 @@ impl Renderer {
             p
         };
         let p_build_shadow = geom("build shadow", Some(&l_build), &m_build, &[vb(40, false, &A_BUILD)], 1)?;
-        const A_PART: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4];
         present_clear(&surface, &device, &queue, "terrain/build/photo pipelines up");
-        let p_obj = geom("obj", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 0)?;
-        // Variants off (a retry after the driver was lost at `obj`): dummy
-        // clones, draws gated on `obj_variants_on` in render().
-        let (p_obj_shadow, p_obj_solid, p_obj_shadow_solid) = if prof.obj_variants {
-            (
-                geom("obj shadow", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 4)?,
-                geom("obj solid", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 5)?,
-                geom("obj shadow solid", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 1)?,
-            )
-        } else {
-            dummy_clones += 3;
-            (dummy_render.clone(), dummy_render.clone(), dummy_render.clone())
+        // Aircraft pipelines: none created here. The menu must show
+        // without the driver ever compiling the aircraft shader; the
+        // first flight frames compile them one at a time (render()).
+        let obj = ObjPipes {
+            sets: [ObjSet::default(), ObjSet::default(), ObjSet::default()],
+            blocked: ObjPipes::load_blocked(&prof.state_dir, prof.version),
+            state_dir: prof.state_dir.clone(),
+            version: prof.version,
+            lost: lost.clone(),
+            l0: l0.clone(),
+            l_casc: l_casc.clone(),
         };
-        // Glass and the propeller blur: blended over the finished, lit scene,
-        // tested against the resolved depth.
-        let p_glass = if !prof.obj_variants {
-            dummy_clones += 1;
-            dummy_render.clone()
-        } else {
-            pipe_begin(&lost, "glass")?;
-            log::info!("renderer: creating pipeline glass (vs/fs_glass)");
-            let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("glass"),
-            layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l0), Some(&l_obj), Some(&l_glass)], immediate_size: 0 })),
-            vertex: wgpu::VertexState { module: &m_obj, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[vb(64, false, &A_PART)] },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Greater), stencil: Default::default(), bias: Default::default() }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &m_obj,
-                entry_point: Some("fs_glass"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-            pipe_up(d, &lost, "glass")?;
-            p
-        };
+        log::info!("renderer: aircraft pipelines deferred (lazy per kind, one per flight frame); start-up compiles no obj module");
         let p_road = geom("road", Some(&l_tileu), &m_road, &[vb(32, false, &A_ROAD)], 2)?;
         const A_AIR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x4, 3 => Float32, 4 => Float32x2];
         let p_field = geom("airfield", Some(&l_tileu), &m_field, &[vb(56, false, &A_AIR)], 2)?;
@@ -2745,7 +3099,7 @@ impl Renderer {
             casc_ub, bg_casc, bg_tileu, l_dres, l_ao, p_gtao, p_ao_blur, p_dres, p_road, p_field, p_lights, dyn_lights, p_tree, p_tree_near, imp, p_tree_shadow, p_tree_shadow_fixed, p_card, near_buf, p_inst, p_inst_shadow, inst_buf, fall_buf, tree_lib: None, inst_lib: None,
             globals_ub, bg0, bg0_pre, bg0_shadow, lut_sky, shadow, shadow_res, bg0_src, scale: s, ao: prof.ao, taa_on: prof.taa, clouds_on: prof.clouds, cloud_shadows_on: prof.cloud_shadows, fx_on: prof.fx, ao_available: prof.ao, obj_variants_on: prof.obj_variants, cloud_step: 1.0, l_tile, l_build, l_composite, l_cloud, l_cloud_apply, l_cloud_temporal, l_post, l_pdraw, l_glass,
             tile_ub, l_photo, photo_ub, p_photo, p_photo_mask, p_photo_shadow, p_photo_shadow_fast, l_skin, p_skin, skin_slots, p_water_top, p_lamp_top, photo_mask, photo_mask_dirty: true, light_cover, light_cover_view, glow_tex, build_ub, obj_ub, bg_obj, l_obj, paint_ub, tile_ibuf, tile_nidx,
-            p_sky, p_terrain, p_terrain_tess, p_terrain_cells, tess_ibuf, tess_nidx, cell_ibuf, p_build, p_build_whole, p_build_shadow, p_obj, p_obj_shadow, p_obj_solid, p_obj_shadow_solid, p_glass, p_composite, p_cloud, p_cloud_apply, p_cloud_temporal, p_particles, p_taa, p_psim, p_down, p_up, p_final, p_final_taa, p_blit, p_logo,
+            p_sky, p_terrain, p_terrain_tess, p_terrain_cells, tess_ibuf, tess_nidx, cell_ibuf, p_build, p_build_whole, p_build_shadow, obj, p_composite, p_cloud, p_cloud_apply, p_cloud_temporal, p_particles, p_taa, p_psim, p_down, p_up, p_final, p_final_taa, p_blit, p_logo,
             psim_ub, pbuf, bg_psim, phead: 0, p_vol, bg_vol_a, bg_vol_b, vol_acc, fluid, fluid_t, ocean, shore, p_shore_cover, smoke_until: 0.0, parts_until: 0.0, now: 0.0, black, targets, cloud_flip: 0, cloud_hist_ok: false, cshadow, lut_bake, lut_haze: 1.0, taa_flip: 0, taa_hist_ok: false, meshes: Vec::new(), egui, logo_font: crate::logo::find_font(), logo_key: None, surface, config, queue, device, stats: [0.0; 4], headless: false, integrated, mali, logo_on: prof.logo, pending_bake: None,
         })
     }
@@ -2848,7 +3202,7 @@ impl Renderer {
         self.taa_hist_ok = false;
         self.logo_key = None;
         let (w, h) = self.render_size();
-        let prof = StartupProfile { scale: self.scale, clouds: self.clouds_on, cloud_shadows: self.cloud_shadows_on, fx: self.fx_on, ao: self.ao && self.ao_available, taa: self.taa_on, logo: self.logo_on, tier: 0, obj_variants: self.obj_variants_on };
+        let prof = StartupProfile { scale: self.scale, clouds: self.clouds_on, cloud_shadows: self.cloud_shadows_on, fx: self.fx_on, ao: self.ao && self.ao_available, taa: self.taa_on, logo: self.logo_on, tier: 0, obj_variants: self.obj_variants_on, state_dir: None, version: "" };
         self.targets = Self::make_targets(&self.device, &self.config, (w, h), &self.l_dres, &self.l_ao, &self.l_composite, &self.l_cloud, &self.l_cloud_apply, &self.l_cloud_temporal, &self.l_post, &self.l_pdraw, &self.l_glass, &self.psim_ub, &self.pbuf, &self.black, &prof);
         self.fluid_t = self.fluid.draw_targets(&self.device, &self.targets.depth, w, h);
     }
@@ -3086,7 +3440,139 @@ impl Renderer {
         self.ground_mats.photos = Some(crate::materials::spawn(fetch));
     }
 
+    /// Compile at most one missing aircraft pipeline this frame, in
+    /// the order the flight needs them: base `obj` first (the aircraft
+    /// appears), then the flown kind's own module, then the variants,
+    /// glass last. One per frame, with the frame presented between
+    /// compiles, is the pacing the start-up burst never had; the
+    /// marker written before each compile means a driver that kills
+    /// the process on one of them loses that slot next run, not the
+    /// whole app. No objs (the menu) compiles nothing.
+    fn ensure_obj_pipeline(&mut self, objs: &[DrawObj]) {
+        if objs.is_empty() || self.obj.lost.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let kinds: Vec<ObjKind> = [ObjKind::Deck, ObjKind::Pit]
+            .into_iter()
+            .filter(|k| objs.iter().any(|o| ObjKind::of(o.glow[1]) == *k))
+            .collect();
+        let mut want: Vec<(ObjKind, ObjSlot)> = vec![(ObjKind::Base, ObjSlot::Obj)];
+        for k in &kinds {
+            want.push((*k, ObjSlot::Obj));
+        }
+        if self.obj_variants_on {
+            want.push((ObjKind::Base, ObjSlot::Solid));
+            for k in &kinds {
+                want.push((*k, ObjSlot::Solid));
+            }
+            want.push((ObjKind::Base, ObjSlot::Shadow));
+            want.push((ObjKind::Base, ObjSlot::ShadowSolid));
+            for k in &kinds {
+                want.push((*k, ObjSlot::Shadow));
+                want.push((*k, ObjSlot::ShadowSolid));
+            }
+            if objs.iter().any(|o| o.glass) {
+                want.push((ObjKind::Base, ObjSlot::Glass));
+                for k in &kinds {
+                    want.push((*k, ObjSlot::Glass));
+                }
+            }
+        }
+        let Some((kind, slot)) = want.into_iter().find(|(k, s)| {
+            self.obj.sets[k.idx()].get(*s).is_none() && !self.obj.blocked.contains(&ObjPipes::label(*k, *s))
+        }) else {
+            return;
+        };
+        let label = ObjPipes::label(kind, slot);
+        let src = obj_module_source(kind, slot.part());
+        log::info!(
+            "renderer: creating pipeline {label} (lazy, {} KB of WGSL, one per frame after the menu)",
+            src.len() / 1024
+        );
+        self.obj.mark_pending(&label);
+        let t0 = std::time::Instant::now();
+        let d = &self.device;
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&label),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        const A_PART: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4];
+        let vb = [Some(wgpu::VertexBufferLayout { array_stride: 64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &A_PART })];
+        let shadow = matches!(slot, ObjSlot::Shadow | ObjSlot::ShadowSolid);
+        let groups_glass = [Some(&self.obj.l0), Some(&self.l_obj), Some(&self.l_glass)];
+        let groups_shadow = [Some(&self.obj.l0), Some(&self.l_obj), Some(&self.obj.l_casc)];
+        let groups_main = [Some(&self.obj.l0), Some(&self.l_obj)];
+        let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: match slot {
+                ObjSlot::Glass => &groups_glass[..],
+                _ if shadow => &groups_shadow[..],
+                _ => &groups_main[..],
+            },
+            immediate_size: 0,
+        });
+        let targets = [
+            Some(wgpu::ColorTargetState { format: HDR, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+            Some(wgpu::ColorTargetState { format: HDR, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+            Some(wgpu::ColorTargetState { format: AMB, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+        ];
+        let glass_target = [Some(wgpu::ColorTargetState {
+            format: HDR,
+            blend: Some(wgpu::BlendState {
+                color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some(if shadow { "vs_shadow" } else { "vs" }),
+                compilation_options: Default::default(),
+                buffers: &vb,
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(slot != ObjSlot::Glass),
+                depth_compare: Some(if shadow { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Greater }),
+                stencil: Default::default(),
+                bias: if shadow { wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } } else { Default::default() },
+            }),
+            multisample: wgpu::MultisampleState { count: if shadow || slot == ObjSlot::Glass { 1 } else { MSAA }, mask: !0, alpha_to_coverage_enabled: false },
+            fragment: match slot {
+                ObjSlot::ShadowSolid => None,
+                ObjSlot::Shadow => Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_shadow"), compilation_options: Default::default(), targets: &[] }),
+                ObjSlot::Glass => Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_glass"), compilation_options: Default::default(), targets: &glass_target }),
+                ObjSlot::Solid => Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_solid"), compilation_options: Default::default(), targets: &targets }),
+                ObjSlot::Obj => Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &targets }),
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+        #[cfg(target_os = "android")]
+        {
+            let _ = d.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if self.obj.lost.load(std::sync::atomic::Ordering::Relaxed) {
+            // The marker stays on disk: next run this slot is blocked.
+            *LOST_PIPELINE.lock().unwrap() = Some(label.clone());
+            log::error!("renderer: the GPU device was lost creating the {label} pipeline; it stays off next run");
+            self.obj.blocked.insert(label);
+            return;
+        }
+        self.obj.clear_pending();
+        let n = PIPE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        PIPE_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        log::info!("renderer: pipeline {n} up ({label}, lazy, {} ms)", t0.elapsed().as_millis());
+        self.obj.sets[kind.idx()].set(slot, p);
+    }
+
     pub fn render(&mut self, mut f: Frame) {
+        self.ensure_obj_pipeline(&f.objs);
         if let Some(bounds) = self.pending_bake.take() {
             if let Some(lib) = &self.tree_lib {
                 log::info!("renderer: baking tree impostors (deferred, first frame)");
@@ -3553,20 +4039,25 @@ impl Renderer {
                     }
                 }
             }
-            let mut cur: Option<bool> = None;
+            let mut cur: Option<(usize, bool)> = None;
             for (i, o) in f.objs.iter().take(n_objs).enumerate() {
                 if o.glass || if shadow { o.cast & bit == 0 || !self.obj_variants_on } else { false } {
                     continue;
                 }
-                if cur != Some(o.cut) {
-                    rp.set_pipeline(match (shadow, o.cut) {
-                        (true, true) => &self.p_obj_shadow,
-                        (true, false) => &self.p_obj_shadow_solid,
-                        (false, true) => &self.p_obj,
-                        (false, false) if self.obj_variants_on => &self.p_obj_solid,
-                        (false, false) => &self.p_obj,
-                    });
-                    cur = Some(o.cut);
+                let kind = ObjKind::of(o.glow[1]);
+                let slot = match (shadow, o.cut) {
+                    (true, true) => ObjSlot::Shadow,
+                    (true, false) => ObjSlot::ShadowSolid,
+                    (false, true) => ObjSlot::Obj,
+                    (false, false) if self.obj_variants_on => ObjSlot::Solid,
+                    (false, false) => ObjSlot::Obj,
+                };
+                // Not compiled yet (lazy, one per frame) or blocked by
+                // the marker: skip this draw, never a dummy pipeline.
+                let Some(pipe) = self.obj.set_for(kind, slot) else { continue };
+                if cur != Some((kind.idx(), o.cut)) {
+                    rp.set_pipeline(pipe);
+                    cur = Some((kind.idx(), o.cut));
                 }
                 let m = &self.meshes[o.mesh];
                 rp.set_bind_group(1, &self.bg_obj, &[i as u32 * 256]);
@@ -3715,7 +4206,8 @@ impl Renderer {
                     if o.glass || o.cast & (1 << PLANE_LAYER) == 0 {
                         continue;
                     }
-                    rp.set_pipeline(if o.cut { &self.p_obj_shadow } else { &self.p_obj_shadow_solid });
+                    let Some(pipe) = self.obj.set_for(ObjKind::of(o.glow[1]), if o.cut { ObjSlot::Shadow } else { ObjSlot::ShadowSolid }) else { continue };
+                    rp.set_pipeline(pipe);
                     let m = &self.meshes[o.mesh];
                     rp.set_bind_group(1, &self.bg_obj, &[i as u32 * 256]);
                     rp.set_vertex_buffer(0, m.vbuf.slice(..));
@@ -3888,11 +4380,12 @@ impl Renderer {
             let mut rp = enc.begin_render_pass(&pass_desc(&[Some(color_att(&t.hdr, false))], Some(ds)));
             rp.set_bind_group(0, &self.bg0, &[]);
             rp.set_bind_group(2, &t.bg_glass, &[]);
-            rp.set_pipeline(&self.p_glass);
             for (i, o) in f.objs.iter().take(n_objs).enumerate() {
                 if !o.glass {
                     continue;
                 }
+                let Some(pipe) = self.obj.set_for(ObjKind::of(o.glow[1]), ObjSlot::Glass) else { continue };
+                rp.set_pipeline(pipe);
                 let m = &self.meshes[o.mesh];
                 rp.set_bind_group(1, &self.bg_obj, &[i as u32 * 256]);
                 rp.set_vertex_buffer(0, m.vbuf.slice(..));
@@ -4018,6 +4511,98 @@ mod startup_tests {
         assert_eq!(lost_feature(), None);
         *LOST_PIPELINE.lock().unwrap() = None;
         assert_eq!(lost_feature(), None);
+    }
+
+    /// v1.0.18 field log: start-up died in silence compiling the one
+    /// ~240 KB `obj` module. The split modules must stay under an
+    /// explicit budget each, or the Mali compiler gets the same meal
+    /// again in a different bowl.
+    #[test]
+    fn obj_modules_stay_under_budget() {
+        let budgets = [
+            (ObjKind::Base, ObjPart::Main, 130_000),
+            (ObjKind::Base, ObjPart::Glass, 70_000),
+            (ObjKind::Base, ObjPart::Shadow, 18_000),
+            (ObjKind::Deck, ObjPart::Main, 195_000),
+            (ObjKind::Deck, ObjPart::Glass, 70_000),
+            (ObjKind::Deck, ObjPart::Shadow, 18_000),
+            (ObjKind::Pit, ObjPart::Main, 175_000),
+            (ObjKind::Pit, ObjPart::Glass, 115_000),
+            (ObjKind::Pit, ObjPart::Shadow, 18_000),
+        ];
+        for (kind, part, budget) in budgets {
+            let src = obj_module_source(kind, part);
+            eprintln!("obj module {kind:?}/{part:?}: {} bytes (budget {budget})", src.len());
+            assert!(src.len() < budget, "{kind:?}/{part:?} is {} bytes, budget {budget}", src.len());
+        }
+    }
+
+    /// Every pruned module must parse and validate: the pruning is
+    /// textual, and a dropped function the entry points still call
+    /// would only surface on the tablet otherwise.
+    #[test]
+    fn obj_modules_validate() {
+        for kind in [ObjKind::Base, ObjKind::Deck, ObjKind::Pit] {
+            for part in [ObjPart::Main, ObjPart::Glass, ObjPart::Shadow] {
+                let src = obj_module_source(kind, part);
+                let module = naga::front::wgsl::parse_str(&src)
+                    .unwrap_or_else(|e| panic!("{kind:?}/{part:?} does not parse: {}", e.emit_to_string(&src)));
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{kind:?}/{part:?} does not validate: {}", e.emit_to_string(&src)));
+                let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+                let want: &[&str] = match part {
+                    ObjPart::Main => &["vs", "fs", "fs_solid"],
+                    ObjPart::Glass => &["vs", "fs_glass"],
+                    ObjPart::Shadow => &["vs_shadow", "fs_shadow"],
+                };
+                for w in want {
+                    assert!(names.contains(w), "{kind:?}/{part:?} missing entry point {w} (has {names:?})");
+                }
+            }
+        }
+    }
+
+    /// The split is real: base carries neither the 747 deck nor the
+    /// Hornet pit, deck carries no pit, pit carries no deck. The
+    /// stub bodies are the tell (the real displays are kilobytes).
+    #[test]
+    fn obj_split_keeps_deck_and_pit_apart() {
+        let base = obj_module_source(ObjKind::Base, ObjPart::Main);
+        assert!(base.contains("fn display747(id: u32, uv: vec2f, px: f32) -> vec3f { return vec3f(0.02); }"));
+        assert!(base.contains("fn display18(id: u32, uv: vec2f, px: f32) -> vec3f { return vec3f(0.02); }"));
+        assert!(!base.contains("fn pfd("), "747 deck leaked into base");
+        assert!(!base.contains("fn hud_ink("), "Hornet pit leaked into base");
+        let deck = obj_module_source(ObjKind::Deck, ObjPart::Main);
+        assert!(deck.contains("fn pfd("), "deck module lost its displays");
+        assert!(!deck.contains("fn hud_ink("), "Hornet pit leaked into deck");
+        let pit = obj_module_source(ObjKind::Pit, ObjPart::Main);
+        assert!(pit.contains("fn ddi_adi("), "pit module lost its displays");
+        assert!(!pit.contains("fn pfd("), "747 deck leaked into pit");
+        assert_eq!(ObjKind::of(0.0), ObjKind::Base);
+        assert_eq!(ObjKind::of(1.0), ObjKind::Deck);
+        assert_eq!(ObjKind::of(2.0), ObjKind::Pit);
+        assert_eq!(ObjKind::of(6.0), ObjKind::Base);
+    }
+
+    /// A marker left by a run the driver killed mid-compile blocks
+    /// that slot next run; a marker from an older version does not.
+    #[test]
+    fn obj_compile_marker_blocks_next_run() {
+        let dir = std::env::temp_dir().join(format!("fableflight-obj-marker-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("obj_compile_pending.txt"), "1.0.19
+obj deck
+").unwrap();
+        let blocked = ObjPipes::load_blocked(&Some(dir.clone()), "1.0.19");
+        assert!(blocked.contains("obj deck"));
+        assert!(!dir.join("obj_compile_pending.txt").exists(), "marker consumed");
+        std::fs::write(dir.join("obj_compile_pending.txt"), "1.0.18
+obj base
+").unwrap();
+        let blocked = ObjPipes::load_blocked(&Some(dir.clone()), "1.0.19");
+        assert!(blocked.is_empty(), "old version marker must not block a fixed build");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2,7 +2,12 @@
 
 Base : sources **v1.0.14** du fork [maxi000q/fable-flight-mobile](https://github.com/maxi000q/fable-flight-mobile) (MIT), lui-même portage natif Android du simulateur open source [FableFlightTeam/FableFlight](https://github.com/FableFlightTeam/FableFlight) (MIT). Merci aux deux projets.
 
-Correctifs de ce build (v1.0.18, d'après le `last_run.log` réel de la v1.0.17 sur Lenovo TB336FU / Mali-G57 MC2) :
+Correctifs de ce build (v1.0.19, d'après le `last_run.log` réel de la v1.0.18 sur Lenovo TB336FU / Mali-G57 MC2) :
+- **Le menu s'affiche sans compiler le shader avion** : en v1.0.18 le démarrage allait jusqu'à 24 pipelines, puis le processus mourait en silence sur la compilation du module `obj` (~240 Ko de WGSL d'un bloc : common + plane + deck 747 + pit F/A-18). Aucune erreur, aucun retry possible. Le démarrage ne compile plus aucune pipeline avion.
+- **Module avion scindé et élagué** : base (tous avions sauf 747/Hornet, ~124 Ko), deck 747 (~194 Ko) et pit F/A-18 (~169 Ko) sont des modules séparés, chacun élagué des fonctions mortes et d'un `common.wgsl` réduit aux fonctions d'éclairage utilisées ; glass (~64 Ko) et shadow (~16 Ko) sont leurs propres modules. Chaque pipeline se compile paresseusement, une par frame de vol, seulement pour l'avion piloté.
+- **Marqueur de compilation persistant** : avant chaque compilation avion, un marqueur nomme la pipeline ; si le driver tue le processus, le run suivant démarre avec cette pipeline coupée (repli base pour deck/pit) et le dit dans le log, au lieu de mourir au même endroit.
+
+Correctifs du build précédent (v1.0.18, d'après le `last_run.log` réel de la v1.0.17) :
 - **Panic `Mismatched pop_error_scope` corrigé** : les deux guards d'erreur de démarrage étaient tenus dans un tuple, droppé dans le mauvais ordre dès qu'un bloc sortait en erreur (le device lost à la pipeline `obj`) — le panic masquait la vraie erreur. Ils vivent maintenant dans une struct qui pop en ordre inverse, y compris en unwind.
 - **Device lost = arrêt immédiat et nommé** : plus de « pipeline up » loggée après une perte de device, plus aucune création sur un device mort (fail-fast avant chaque pipeline), et une erreur de validation ne marque plus le device comme perdu.
 - **Effets coupés = zéro pipeline créée** : nuages/ombres de nuages/ao/taa/logo/fx/fluid éteints clonent deux pipelines dummy uniques au lieu de créer ~31 pipelines noop dans le burst de démarrage. Un seul module noop partagé.

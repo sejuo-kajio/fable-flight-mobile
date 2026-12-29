@@ -43,7 +43,9 @@ fn device_loss_stops_startup_before_up_log() {
 /// on the v1.0.17 Mali profile).
 #[test]
 fn off_effects_clone_dummies() {
-    assert!(RENDER.matches("dummy_render.clone()").count() >= 15);
+    // 13 since v1.0.19: the four aircraft-variant dummy clones are
+    // gone, those pipelines are lazy Option slots now, never dummies.
+    assert!(RENDER.matches("dummy_render.clone()").count() >= 13);
     assert!(RENDER.matches("dummy_compute.clone()").count() >= 2);
     assert!(FLUID.contains("dummy_cp"), "fluid clones one dummy compute");
     assert!(FLUID.contains("dummy_rp"), "fluid clones one dummy render");
@@ -58,4 +60,21 @@ fn retry_ladder_shrinks_by_tier() {
     assert!(LIB.contains("p.tier = attempt - 1"));
     assert!(LIB.contains("\"obj variants\" => p.obj_variants = false"));
     assert!(RENDER.contains("effective profile tier"));
+}
+
+/// v1.0.18 field log: 24 pipelines up, then the process died in
+/// silence compiling the one ~240 KB `obj` module at start-up. The
+/// menu must show without compiling any aircraft pipeline: no `obj`
+/// module assembled in Renderer::new, lazy per-kind creation in
+/// render(), one pipeline per frame, marker written before compile.
+#[test]
+fn obj_compiles_lazily_after_the_menu() {
+    assert!(!RENDER.contains("let m_obj ="), "start-up must not assemble the obj module");
+    assert!(RENDER.contains("aircraft pipelines deferred"), "start-up logs the deferral");
+    assert!(RENDER.contains("fn ensure_obj_pipeline"), "lazy creation exists");
+    assert!(RENDER.contains("self.ensure_obj_pipeline(&f.objs)"), "render drives lazy creation");
+    assert!(RENDER.contains("if objs.is_empty()"), "the menu (no objs) compiles nothing");
+    assert!(RENDER.contains("mark_pending(&label)"), "marker written before compiling");
+    assert!(RENDER.contains("obj_module_source(kind, slot.part())"), "pruned per-kind modules");
+    assert!(LIB.contains("VERSION: &str = \"1.0.19\""), "version bumped");
 }

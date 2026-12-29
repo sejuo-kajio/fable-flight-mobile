@@ -115,7 +115,7 @@ const INTEGRATED_SCALE: f32 = 0.75;
 const MOBILE_SCALE: f32 = 0.5;
 /// The app's version, as the APK carries it: start-up state that should not
 /// outlive a release (the GPU pipeline blacklist) is keyed to it.
-pub(crate) const VERSION: &str = "1.0.18";
+pub(crate) const VERSION: &str = "1.0.19";
 /// Where the Android app keeps its files (last_run.log's folder), for state
 /// that should outlive a start-up attempt. None on a desktop, where the
 /// GPU blacklist simply stays in memory for the one run.
@@ -796,7 +796,7 @@ impl GpuBlacklist {
         if let Some(p) = GPU_STATE_DIR.get().and_then(|d| d.as_ref()).map(|d| d.join("gpu_blacklist.txt")) {
             if let Ok(s) = std::fs::read_to_string(&p) {
                 let mut lines = s.lines();
-                if lines.next() == Some(concat!("# ", "1.0.18")) {
+                if lines.next() == Some(format!("# {VERSION}").as_str()) {
                     for l in lines {
                         if let Some(f) = match l {
                             "clouds" => Some("clouds"),
@@ -884,6 +884,8 @@ impl Game {
         let mut renderer = None;
         for attempt in 1..=4u32 {
             let mut p = render::StartupProfile::full(gfx.scale);
+            p.state_dir = GPU_STATE_DIR.get().and_then(|d| d.clone());
+            p.version = VERSION;
             // The tier is what makes a retry smaller even where the Mali
             // override already cut every effect (see StartupProfile).
             p.tier = attempt - 1;
