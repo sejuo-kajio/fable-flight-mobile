@@ -30,7 +30,7 @@ build_variant() {
     local pkg="com.sejuokajio.fableflight${suffix}"
     local vcode vname ks kspass label
     if [ "$variant" = debug ]; then
-        vcode=116; vname="1.0.16-debug"
+        vcode=117; vname="1.0.17-debug"
         # Sign debug with the same committed key as release: a fresh CI
         # checkout has no debug.keystore, so generating one per build gave
         # every APK a different signature and forced an uninstall (losing
@@ -39,7 +39,7 @@ build_variant() {
         ks=${KS_FILE:?set KS_FILE to our keystore}; kspass=${KS_PASS:?set KS_PASS}
         label="Fable Flight Dbg"
     else
-        vcode=16; vname="1.0.16"
+        vcode=17; vname="1.0.17"
         ks=${KS_FILE:?set KS_FILE to our keystore}; kspass=${KS_PASS:?set KS_PASS}
         label="Fable Flight"
     fi
