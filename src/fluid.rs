@@ -423,8 +423,20 @@ impl FluidGpu {
         let stat_groups = (((ln[0] / 4).max(1)) * ((ln[1] / 4).max(1)) * ((ln[2] / 4).max(1))) as u64;
         let stats_size = stat_groups * 48;
         let prefix = shader_prefix(grid);
-        let m_sim = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid sim"), source: wgpu::ShaderSource::Wgsl(format!("{prefix}\n{}", include_str!("shaders/fluid_sim.wgsl")).into()) });
-        let m_draw = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid draw"), source: wgpu::ShaderSource::Wgsl(format!("{common}\n{prefix}\n{}", include_str!("shaders/fluid_draw.wgsl")).into()) });
+        // Disabled (the reduced Mali profile): do not assemble or compile
+        // the real fluid shaders at all. They are 12 pipelines with
+        // texture_storage_3d writes — the class of work that faulted
+        // phone GPUs at start-up before — for an effect that never runs.
+        // The noop module keeps every layout and bind group below valid.
+        let (m_sim, m_draw) = if enabled {
+            (
+                d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid sim"), source: wgpu::ShaderSource::Wgsl(format!("{prefix}\n{}", include_str!("shaders/fluid_sim.wgsl")).into()) }),
+                d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid draw"), source: wgpu::ShaderSource::Wgsl(format!("{common}\n{prefix}\n{}", include_str!("shaders/fluid_draw.wgsl")).into()) }),
+            )
+        } else {
+            let noop = || d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid (off)"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/noop.wgsl").into()) });
+            (noop(), noop())
+        };
         let fu_size = std::mem::size_of::<FU>() as u64;
         let ub = d.create_buffer(&wgpu::BufferDescriptor { label: Some("fluid u"), size: fu_size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         // One source slot when disabled: the buffer only has to exist for
@@ -477,6 +489,10 @@ impl FluidGpu {
         });
         let pl_sim = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l_sim)], immediate_size: 0 });
         let cp = |entry: &str, constants: &[(&str, f64)]| {
+            // Disabled: the noop module's cs entry, and no override
+            // constants (the noop shader declares none; passing the
+            // pressure parity would be a validation error).
+            let (entry, constants) = if enabled { (entry, constants) } else { ("cs", &[][..]) };
             d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&pl_sim), module: &m_sim, entry_point: Some(entry), compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() }, cache: None })
         };
         let v = |t: &wgpu::Texture| view(t);
@@ -535,6 +551,8 @@ impl FluidGpu {
         let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(l0), Some(&l_draw)], immediate_size: 0 });
         let target = |format, blend| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL });
         let pipe = |label: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+            // Disabled: m_draw is the noop module (vs_full + fs only).
+            let fs = if enabled { fs } else { "fs" };
             d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
