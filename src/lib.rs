@@ -115,7 +115,7 @@ const INTEGRATED_SCALE: f32 = 0.75;
 const MOBILE_SCALE: f32 = 0.5;
 /// The app's version, as the APK carries it: start-up state that should not
 /// outlive a release (the GPU pipeline blacklist) is keyed to it.
-pub(crate) const VERSION: &str = "1.0.17";
+pub(crate) const VERSION: &str = "1.0.18";
 /// Where the Android app keeps its files (last_run.log's folder), for state
 /// that should outlive a start-up attempt. None on a desktop, where the
 /// GPU blacklist simply stays in memory for the one run.
@@ -796,7 +796,7 @@ impl GpuBlacklist {
         if let Some(p) = GPU_STATE_DIR.get().and_then(|d| d.as_ref()).map(|d| d.join("gpu_blacklist.txt")) {
             if let Ok(s) = std::fs::read_to_string(&p) {
                 let mut lines = s.lines();
-                if lines.next() == Some(concat!("# ", "1.0.17")) {
+                if lines.next() == Some(concat!("# ", "1.0.18")) {
                     for l in lines {
                         if let Some(f) = match l {
                             "clouds" => Some("clouds"),
@@ -805,6 +805,7 @@ impl GpuBlacklist {
                             "ao" => Some("ao"),
                             "taa" => Some("taa"),
                             "logo" => Some("logo"),
+                            "obj variants" => Some("obj variants"),
                             _ => None,
                         } {
                             off.insert(f);
@@ -883,6 +884,9 @@ impl Game {
         let mut renderer = None;
         for attempt in 1..=4u32 {
             let mut p = render::StartupProfile::full(gfx.scale);
+            // The tier is what makes a retry smaller even where the Mali
+            // override already cut every effect (see StartupProfile).
+            p.tier = attempt - 1;
             if attempt >= 2 {
                 p.logo = false;
                 p.scale = p.scale.min(0.35);
@@ -906,10 +910,11 @@ impl Game {
                     "fx" => p.fx = false,
                     "ao" => p.ao = false,
                     "taa" => p.taa = false,
+                    "obj variants" => p.obj_variants = false,
                     _ => p.logo = false,
                 }
             }
-            log::info!("Game::new: renderer attempt {attempt}/4 (scale {:.2}, clouds {}, fx {}, ao {}, taa {}, logo {})", p.scale, p.clouds, p.fx, p.ao, p.taa, p.logo);
+            log::info!("Game::new: renderer attempt {attempt}/4 (tier {}, scale {:.2}, clouds {}, fx {}, ao {}, taa {}, logo {}, obj_variants {})", p.tier, p.scale, p.clouds, p.fx, p.ao, p.taa, p.logo, p.obj_variants);
             let attempt_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 pollster::block_on(Renderer::new(window.clone(), gfx.vsync, &p))
             }))
@@ -928,6 +933,7 @@ impl Game {
                         (!p.ao).then_some("ambient occlusion"),
                         (!p.taa).then_some("anti-aliasing"),
                         (!p.logo).then_some("the start logo"),
+                        (!p.obj_variants).then_some("aircraft pipeline variants"),
                     ]
                     .into_iter()
                     .flatten()
@@ -955,7 +961,7 @@ impl Game {
                     }
                     // Let the dead device's driver threads go before the next
                     // one opens; a beat for the system to reclaim its memory.
-                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
                     if cfg!(target_os = "android") {
                         let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
                         let grab = |k: &str| mem.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).map(|kb| kb / 1024);
@@ -5427,6 +5433,52 @@ struct App {
     /// quitting silently, and a later surface recreation has the window.
     window: Option<Arc<Window>>,
     init_error: Option<String>,
+    /// The dark-red error frame has been presented (once).
+    error_shown: bool,
+}
+
+/// Present one dark-red frame on the window: a failed start must be
+/// VISIBLE, not a frozen loading colour or a silent quit. Best-effort on
+/// a fresh minimal device (the game's device may be the thing that
+/// died); the exact cause is in last_run.log either way.
+fn present_error_frame(window: &Arc<Window>) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = instance.create_surface(window.clone()).ok()?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() })).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let size = window.inner_size();
+        let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1))?;
+        config.present_mode = wgpu::PresentMode::Fifo;
+        surface.configure(&device, &config);
+        if let wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = surface.get_current_texture() {
+            let view = frame.texture.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("start-up error"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.35, g: 0.03, b: 0.03, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            queue.submit([enc.finish()]);
+            queue.present(frame);
+            log::error!("start-up failed; dark-red error frame presented (cause in last_run.log)");
+            return Some(());
+        }
+        None
+    }));
+    if !matches!(result, Ok(Some(()))) {
+        log::error!("start-up failed; could not present the error frame (cause in last_run.log)");
+    }
 }
 
 impl ApplicationHandler for App {
@@ -5768,6 +5820,12 @@ impl ApplicationHandler for App {
             }
         }
         if self.init_error.is_some() && self.game.is_none() {
+            if !self.error_shown {
+                self.error_shown = true;
+                if let Some(w) = &self.window {
+                    present_error_frame(w);
+                }
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if let Some(g) = &self.game {
@@ -5903,7 +5961,7 @@ pub fn main() -> anyhow::Result<()> {
     i18n::set_lang(args.lang.or(settings::Settings::load().lang).unwrap_or_else(i18n::Lang::detect));
     let el = EventLoop::new()?;
     el.set_control_flow(ControlFlow::Poll);
-    el.run_app(&mut App { args, game: None, init_rx: None, window: None, init_error: None })?;
+    el.run_app(&mut App { args, game: None, init_rx: None, window: None, init_error: None, error_shown: false })?;
     Ok(())
 }
 
@@ -5992,7 +6050,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         }
     };
     el.set_control_flow(ControlFlow::Poll);
-    if let Err(e) = el.run_app(&mut App { args, game: None, init_rx: None, window: None, init_error: None }) {
+    if let Err(e) = el.run_app(&mut App { args, game: None, init_rx: None, window: None, init_error: None, error_shown: false }) {
         log::error!("event loop run: {e}");
     }
     log::info!("android_main: event loop finished");

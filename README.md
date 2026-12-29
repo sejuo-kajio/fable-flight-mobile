@@ -2,7 +2,14 @@
 
 Base : sources **v1.0.14** du fork [maxi000q/fable-flight-mobile](https://github.com/maxi000q/fable-flight-mobile) (MIT), lui-même portage natif Android du simulateur open source [FableFlightTeam/FableFlight](https://github.com/FableFlightTeam/FableFlight) (MIT). Merci aux deux projets.
 
-Correctifs de ce build (v1.0.17) :
+Correctifs de ce build (v1.0.18, d'après le `last_run.log` réel de la v1.0.17 sur Lenovo TB336FU / Mali-G57 MC2) :
+- **Panic `Mismatched pop_error_scope` corrigé** : les deux guards d'erreur de démarrage étaient tenus dans un tuple, droppé dans le mauvais ordre dès qu'un bloc sortait en erreur (le device lost à la pipeline `obj`) — le panic masquait la vraie erreur. Ils vivent maintenant dans une struct qui pop en ordre inverse, y compris en unwind.
+- **Device lost = arrêt immédiat et nommé** : plus de « pipeline up » loggée après une perte de device, plus aucune création sur un device mort (fail-fast avant chaque pipeline), et une erreur de validation ne marque plus le device comme perdu.
+- **Effets coupés = zéro pipeline créée** : nuages/ombres de nuages/ao/taa/logo/fx/fluid éteints clonent deux pipelines dummy uniques au lieu de créer ~31 pipelines noop dans le burst de démarrage. Un seul module noop partagé.
+- **Retry réellement plus petit** : chaque tentative descend d'un tier (échelle, shadow map, matériaux, masque photo), et une perte à `obj` coupe ses variantes (shadow/solid/glass) aux tentatives suivantes et aux runs suivants (blacklist).
+- **Échec visible** : frame rouge sombre présentée si le démarrage échoue, cause exacte dans `last_run.log` (flushé à chaque ligne, miroir `Android/media/com.sejuokajio.fableflight/last_run.log`).
+
+Correctifs du build précédent (v1.0.17) :
 - **Cause du crash v1.0.15/v1.0.16 trouvée et corrigée** : le module shader « noop » des effets coupés ne définissait pas l'entry point `vs_full` que 9 pipelines plein écran demandaient même effet éteint. Sur le profil Mali réduit, ces 9 pipelines étaient invalides, les 4 tentatives de démarrage échouaient en validation, et l'app sortait sur écran noir. `src/shaders/noop.wgsl` définit maintenant `vs`, `vs_full`, `fs`, `cs`, avec un test qui verrouille la liste. Les modules des effets éteints (nuages/ao/taa/particules/fluid) ne sont plus assemblés ni compilés au démarrage.
 - Démarrage **non bloquant** : le thread d'événements Android n'attend plus la fin de l'initialisation (cause de l'écran noir + « ne répond plus » sur Lenovo Dimensity 6300 / Mali-G57).
 - **Profil Mali réduit d'emblée** (nuages/fx/ao/taa/logo coupés au démarrage, échelle de rendu 0.30, allocations réduites, mémoire théorique ~109 Mio avant première frame).

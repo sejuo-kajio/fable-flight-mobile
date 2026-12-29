@@ -434,8 +434,8 @@ impl FluidGpu {
                 d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid draw"), source: wgpu::ShaderSource::Wgsl(format!("{common}\n{prefix}\n{}", include_str!("shaders/fluid_draw.wgsl")).into()) }),
             )
         } else {
-            let noop = || d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid (off)"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/noop.wgsl").into()) });
-            (noop(), noop())
+            let noop = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fluid (off)"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/noop.wgsl").into()) });
+            (noop.clone(), noop)
         };
         let fu_size = std::mem::size_of::<FU>() as u64;
         let ub = d.create_buffer(&wgpu::BufferDescriptor { label: Some("fluid u"), size: fu_size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -488,11 +488,16 @@ impl FluidGpu {
             entries: &[ub_entry(0, false, fu_size), buf(1, true), tex3(2), tex3(3), tex3(4), st3(5), st3(6), st3(7), buf(8, false), buf(9, false), buf(10, false), tex2u(11), samp_entry(12, wgpu::SamplerBindingType::Filtering), st3(13), buf(14, false), tex2u(15), tex3(16), buf(17, false), buf(18, true), buf(19, false)],
         });
         let pl_sim = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l_sim)], immediate_size: 0 });
+        // Disabled: ONE dummy compute pipeline, cloned for every field —
+        // creating 10 noop pipelines was 10 driver creations for an
+        // effect that never dispatches (the v1.0.17 Mali start-up burst).
+        let dummy_cp = (!enabled).then(|| {
+            d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("fluid dummy"), layout: Some(&pl_sim), module: &m_sim, entry_point: Some("cs"), compilation_options: Default::default(), cache: None })
+        });
         let cp = |entry: &str, constants: &[(&str, f64)]| {
-            // Disabled: the noop module's cs entry, and no override
-            // constants (the noop shader declares none; passing the
-            // pressure parity would be a validation error).
-            let (entry, constants) = if enabled { (entry, constants) } else { ("cs", &[][..]) };
+            if let Some(dummy) = &dummy_cp {
+                return dummy.clone();
+            }
             d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(&pl_sim), module: &m_sim, entry_point: Some(entry), compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() }, cache: None })
         };
         let v = |t: &wgpu::Texture| view(t);
@@ -550,9 +555,23 @@ impl FluidGpu {
         let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(l0), Some(&l_draw)], immediate_size: 0 });
         let target = |format, blend| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL });
+        let dummy_rp = (!enabled).then(|| {
+            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("fluid dummy draw"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &m_draw, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState { module: &m_draw, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[target(crate::render::HDR, None)] }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
         let pipe = |label: &str, fs: &str, targets: &[Option<wgpu::ColorTargetState>]| {
-            // Disabled: m_draw is the noop module (vs_full + fs only).
-            let fs = if enabled { fs } else { "fs" };
+            if let Some(dummy) = &dummy_rp {
+                return dummy.clone();
+            }
             d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),

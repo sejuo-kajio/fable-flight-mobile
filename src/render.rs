@@ -816,6 +816,15 @@ pub struct Renderer {
     clouds_on: bool,
     cloud_shadows_on: bool,
     fx_on: bool,
+    /// AO pipelines were actually compiled at start-up. The graphics
+    /// settings can flip `ao` back on at any time (apply_graphics), so
+    /// the frame must gate on this too: with AO off at start-up the AO
+    /// pipelines are dummy clones that must never be drawn.
+    ao_available: bool,
+    /// Aircraft pipeline variants were compiled (see StartupProfile).
+    /// Off: shadow draws of the aircraft are skipped, the main view
+    /// folds solid into `obj`, and glass is not drawn.
+    obj_variants_on: bool,
     /// cloud raymarch step length relative to High (clouds.wgsl)
     pub cloud_step: f32,
     casc_ub: wgpu::Buffer,
@@ -1386,11 +1395,29 @@ pub struct StartupProfile {
     pub ao: bool,
     pub taa: bool,
     pub logo: bool,
+    /// Retry depth (0 = first attempt). Each later attempt must be
+    /// genuinely smaller in EFFECTIVE terms, not only in the profile
+    /// Game::new asked for: on Mali the reduced profile already turns
+    /// every effect off and caps the scale, so a ladder that only cuts
+    /// effects/scale replays the identical start-up after a device loss
+    /// (v1.0.17 on the Lenovo: attempt 2 died even earlier, at composite,
+    /// on a driver still degraded by attempt 1). The tier therefore also
+    /// caps the shadow map, the ground-material side and the photo mask,
+    /// and is logged with the effective profile.
+    pub tier: u32,
+    /// The aircraft pipeline variants (shadow, solid, glass). Off: only
+    /// the main `obj` pipeline is compiled, the variants are dummy clones
+    /// and their draws are skipped/folded into `obj`. The `obj` module is
+    /// the biggest shader in the game (common + plane + 747 deck + F/A-18
+    /// pit, ~240 KB of WGSL) and the pipeline the Mali driver was lost at
+    /// in v1.0.17; a retry after that loss must not compile its four
+    /// variants again.
+    pub obj_variants: bool,
 }
 
 impl StartupProfile {
     pub fn full(scale: f32) -> Self {
-        Self { scale, clouds: true, cloud_shadows: true, fx: true, ao: true, taa: true, logo: true }
+        Self { scale, clouds: true, cloud_shadows: true, fx: true, ao: true, taa: true, logo: true, tier: 0, obj_variants: true }
     }
 }
 
@@ -1411,6 +1438,7 @@ pub fn lost_feature() -> Option<&'static str> {
         "gtao" | "ao blur" => "ao",
         "taa" | "final taa" => "taa",
         "logo" => "logo",
+        "obj" | "obj shadow" | "obj solid" | "obj shadow solid" | "glass" => "obj variants",
         _ => return None,
     })
 }
@@ -1423,10 +1451,26 @@ pub fn lost_feature() -> Option<&'static str> {
 /// each time. A poll and a pause between compiles keeps its queue shallow,
 /// and a loss surfaces at the pipeline that caused it, not twenty later.
 static PIPE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Pipelines actually created (compiled) in this process, across attempts:
+/// the start-up inventory the field log can be checked against. Dummy
+/// clones for turned-off effects are NOT counted — they compile nothing.
+static PIPE_CREATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Shader modules assembled and their WGSL bytes, across attempts: the
+/// compile budget a start-up actually spent, printed in the field log.
+static MODULE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MODULE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Fail fast before creating anything else on a dead device: after a
+/// device loss every further creation is wasted work on a degraded
+/// driver, and on Mali it is what turned one loss into a process death.
+fn pipe_begin(lost: &std::sync::atomic::AtomicBool, label: &str) -> anyhow::Result<()> {
+    if lost.load(std::sync::atomic::Ordering::Relaxed) {
+        anyhow::bail!("the GPU device was already lost before the {label} pipeline");
+    }
+    Ok(())
+}
 
 fn pipe_up(d: &wgpu::Device, lost: &std::sync::atomic::AtomicBool, label: &str) -> anyhow::Result<()> {
-    let n = PIPE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    log::info!("renderer: pipeline {n} up ({label})");
     #[cfg(target_os = "android")]
     {
         let _ = d.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
@@ -1434,10 +1478,18 @@ fn pipe_up(d: &wgpu::Device, lost: &std::sync::atomic::AtomicBool, label: &str) 
     }
     #[cfg(not(target_os = "android"))]
     let _ = d;
+    // The loss check comes BEFORE the "up" log: v1.0.17 logged
+    // "pipeline 42 up (obj)" after the device-lost error, which read as
+    // success and hid the exact culprit. A pipeline the device died
+    // compiling is never "up".
     if lost.load(std::sync::atomic::Ordering::Relaxed) {
         *LOST_PIPELINE.lock().unwrap() = Some(label.to_string());
+        log::error!("renderer: the GPU device was lost creating the {label} pipeline; start-up stops here");
         anyhow::bail!("the GPU device was lost at the {label} pipeline");
     }
+    let n = PIPE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    PIPE_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    log::info!("renderer: pipeline {n} up ({label})");
     Ok(())
 }
 
@@ -1457,14 +1509,33 @@ fn wait_gpu(d: &wgpu::Device, lost: &std::sync::atomic::AtomicBool, what: &str) 
 /// surfacing later as an invalid resource on an innocent submit (which on
 /// Mali read as a black screen then a dead process). Push before a block,
 /// `check_scope(..).await?` after it.
-fn push_scope(d: &wgpu::Device) -> (wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard) {
+/// The two guards as one value whose Drop pops them in REVERSE push
+/// order. A plain tuple drops its fields in declaration order (oom, then
+/// val) — the wrong order — so any `?` bail inside a scoped block (the
+/// device-lost bail at the `obj` pipeline in v1.0.17) panicked with
+/// "Mismatched pop_error_scope call" while unwinding, masking the real
+/// error and killing the attempt. Never hold the guards in a tuple.
+struct ErrorScopes {
+    oom: Option<wgpu::ErrorScopeGuard>,
+    val: Option<wgpu::ErrorScopeGuard>,
+}
+
+impl Drop for ErrorScopes {
+    fn drop(&mut self) {
+        // Reverse of push order: validation was pushed last, pops first.
+        drop(self.val.take());
+        drop(self.oom.take());
+    }
+}
+
+fn push_scope(d: &wgpu::Device) -> ErrorScopes {
     let oom = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let val = d.push_error_scope(wgpu::ErrorFilter::Validation);
-    (oom, val)
+    ErrorScopes { oom: Some(oom), val: Some(val) }
 }
-async fn check_scope(_d: &wgpu::Device, block: &str, scope: (wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard)) -> anyhow::Result<()> {
-    let val = scope.1.pop().await;
-    let oom = scope.0.pop().await;
+async fn check_scope(_d: &wgpu::Device, block: &str, mut scope: ErrorScopes) -> anyhow::Result<()> {
+    let val = scope.val.take().expect("validation scope present").pop().await;
+    let oom = scope.oom.take().expect("oom scope present").pop().await;
     if let Some(e) = oom.or(val) {
         log::error!("renderer: start-up block '{block}' failed: {e}");
         anyhow::bail!("renderer: start-up block '{block}' failed: {e}");
@@ -1654,12 +1725,29 @@ impl Renderer {
         let mali = info.name.contains("Mali");
         let mali_reduced;
         let prof = if mali {
-            log::warn!("renderer: Mali GPU detected; starting on the reduced profile (clouds/fx/ao/taa/logo off, scale 0.30, reduced allocations)");
-            mali_reduced = StartupProfile { scale: prof.scale.min(0.30), clouds: false, cloud_shadows: false, fx: false, ao: false, taa: false, logo: false };
+            // The tier survives the Mali override: each retry caps the
+            // scale (and below, the shadow/det/mask sides) further, so a
+            // later attempt is never the identical start-up replayed.
+            let scale_cap = [0.30, 0.25, 0.20, 0.15][(prof.tier.min(3)) as usize];
+            log::warn!("renderer: Mali GPU detected; starting on the reduced profile (clouds/fx/ao/taa/logo off, scale {scale_cap:.2}, tier {}, reduced allocations)", prof.tier);
+            mali_reduced = StartupProfile { scale: prof.scale.min(scale_cap), clouds: false, cloud_shadows: false, fx: false, ao: false, taa: false, logo: false, tier: prof.tier, obj_variants: prof.obj_variants };
             &mali_reduced
         } else {
             prof
         };
+        // The EFFECTIVE profile, printed before any heavy work: a field
+        // log must prove which profile actually ran (the profile asked
+        // for and the one Mali forces are different things).
+        let tier = prof.tier.min(3) as usize;
+        let (shadow_cap, det_side, mask_side) = if mali {
+            ([512, 256, 256, 256][tier], [256, 128, 128, 64][tier], [512, 256, 128, 64][tier])
+        } else {
+            (SHADOW_RES, DET_N, PHOTO_MASK)
+        };
+        log::info!(
+            "renderer: effective profile tier {} scale {:.2} clouds {} cloud_shadows {} fx {} ao {} taa {} logo {} obj_variants {} shadow {} det {} photo_mask {}",
+            prof.tier, prof.scale, prof.clouds, prof.cloud_shadows, prof.fx, prof.ao, prof.taa, prof.logo, prof.obj_variants, shadow_cap, det_side, mask_side
+        );
         let integrated = info.device_type == wgpu::DeviceType::IntegratedGpu;
         // Requiring an 8192 texture limit locks out GPUs that top out at
         // 4096 (plenty of phones of the 4 GB-RAM era: Mali-G52 and the
@@ -1682,7 +1770,14 @@ impl Renderer {
             let lost = lost.clone();
             move |e| {
                 log::error!("wgpu uncaptured error: {e}");
-                lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                // Only an internal (driver) error means the device is
+                // gone. A validation/OOM error is reported by the start-up
+                // error scopes with its block name; marking it "lost"
+                // here misnamed the culprit pipeline and blacklisted the
+                // wrong effect.
+                if matches!(e, wgpu::Error::Internal { .. }) {
+                    lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }));
         device.set_device_lost_callback({
@@ -1720,8 +1815,18 @@ impl Renderer {
         // constants are injected before the module source, matching `MSAA`
         // and `CS_RES` on this build.
         let overrides = format!("const SAMPLES = {MSAA}u;\nconst CS_RES = {CS_RES}.0;\n");
-        let module = |name: &str, src: &str| d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(format!("{overrides}{common}\n{src}").into()) });
-        let module_s = |name: &str, src: &str| d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(format!("{overrides}{src}").into()) });
+        let module = |name: &str, src: &str| {
+            let full = format!("{overrides}{common}\n{src}");
+            MODULE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MODULE_BYTES.fetch_add(full.len(), std::sync::atomic::Ordering::Relaxed);
+            d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(full.into()) })
+        };
+        let module_s = |name: &str, src: &str| {
+            let full = format!("{overrides}{src}");
+            MODULE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MODULE_BYTES.fetch_add(full.len(), std::sync::atomic::Ordering::Relaxed);
+            d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(full.into()) })
+        };
         let m_lut = module("lut", include_str!("shaders/lut.wgsl"));
         let m_terrain = module("terrain", include_str!("shaders/terrain.wgsl"));
         let m_photo = module("photo", include_str!("shaders/photo.wgsl"));
@@ -1741,36 +1846,33 @@ impl Renderer {
         // parsed and translated by naga on every attempt for pipelines
         // that use the noop module anyway. A fresh noop module stands
         // in; it is a few hundred bytes.
-        let noop_module = |name: &str| d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/noop.wgsl").into()) });
-        let m_cloud = if prof.clouds || prof.cloud_shadows { module("clouds", &format!("{sky}\n{}", include_str!("shaders/clouds.wgsl"))) } else { noop_module("clouds (off)") };
+        // ONE noop module for every turned-off effect (cloned handles,
+        // not one module per effect): a pipeline that draws nothing, in
+        // place of one whose real shader has killed this GPU before (see
+        // StartupProfile). noop.wgsl must define every entry point name
+        // asked of it below (vs, vs_full, fs, cs): the full-screen passes
+        // ask for vs_full even when off, and its absence invalidated 9
+        // pipelines on the Mali profile — every start-up attempt failed
+        // validation and the app exited on a black screen (v1.0.15/16).
+        let m_noop = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("noop"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/noop.wgsl").into()) });
+        let m_cloud = if prof.clouds || prof.cloud_shadows { module("clouds", &format!("{sky}\n{}", include_str!("shaders/clouds.wgsl"))) } else { m_noop.clone() };
         let m_post = module("post", include_str!("shaders/post.wgsl"));
-        let m_psim = if prof.fx { module("psim", include_str!("shaders/particles_sim.wgsl")) } else { noop_module("psim (off)") };
-        let m_pdraw = if prof.fx { module("pdraw", include_str!("shaders/particles_draw.wgsl")) } else { noop_module("pdraw (off)") };
+        let m_psim = if prof.fx { module("psim", include_str!("shaders/particles_sim.wgsl")) } else { m_noop.clone() };
+        let m_pdraw = if prof.fx { module("pdraw", include_str!("shaders/particles_draw.wgsl")) } else { m_noop.clone() };
         let m_road = module("roads", include_str!("shaders/roads.wgsl"));
         let m_field = module("airfield", include_str!("shaders/airfield.wgsl"));
         let m_lights = module("lights", include_str!("shaders/lights.wgsl"));
         let m_tree = module("trees", include_str!("shaders/trees.wgsl"));
         let m_inst = module("inst", &format!("{facade}\n{}", include_str!("shaders/inst.wgsl")));
-        let m_vol = if prof.fx { module("vol", include_str!("shaders/vol.wgsl")) } else { noop_module("vol (off)") };
-        let m_ao = if prof.ao { module("ao", include_str!("shaders/ao.wgsl")) } else { noop_module("ao (off)") };
-        let m_taa = if prof.taa { module("taa", include_str!("shaders/taa.wgsl")) } else { noop_module("taa (off)") };
+        let m_vol = if prof.fx { module("vol", include_str!("shaders/vol.wgsl")) } else { m_noop.clone() };
+        let m_ao = if prof.ao { module("ao", include_str!("shaders/ao.wgsl")) } else { m_noop.clone() };
+        let m_taa = if prof.taa { module("taa", include_str!("shaders/taa.wgsl")) } else { m_noop.clone() };
         let m_dres = module_s("resolve", include_str!("shaders/resolve.wgsl"));
-        // A pipeline that draws nothing, in place of one whose real shader
-        // has killed this GPU before (see StartupProfile): the same layouts
-        // and formats, so the frame's passes stay valid — the effect is
-        // simply absent from the frame. noop.wgsl must define every entry
-        // point name asked of it below (vs, vs_full, fs, cs): the
-        // full-screen passes ask for vs_full even when off, and its
-        // absence invalidated 9 pipelines on the Mali profile — every
-        // start-up attempt failed validation and the app exited on a
-        // black screen (v1.0.15/v1.0.16).
-        let m_noop = noop_module("noop");
-        log::info!("renderer: {} shader modules assembled", [
-            (&m_lut, "lut"), (&m_terrain, "terrain"), (&m_photo, "photo"), (&m_build, "buildings"), (&m_obj, "plane"),
-            (&m_comp, "composite"), (&m_cloud, "clouds"), (&m_post, "post"), (&m_psim, "psim"), (&m_pdraw, "pdraw"),
-            (&m_road, "roads"), (&m_field, "airfield"), (&m_lights, "lights"), (&m_tree, "trees"), (&m_inst, "inst"),
-            (&m_vol, "vol"), (&m_ao, "ao"), (&m_taa, "taa"), (&m_dres, "resolve"),
-        ].len());
+        log::info!(
+            "renderer: shader modules assembled this process: {} modules, {} KB of WGSL (turned-off effects share the one noop module)",
+            MODULE_N.load(std::sync::atomic::Ordering::Relaxed),
+            MODULE_BYTES.load(std::sync::atomic::Ordering::Relaxed) / 1024
+        );
 
         // ---- shared resources
         let sampler = |addr, aniso: u16, cmp| {
@@ -1835,7 +1937,7 @@ impl Renderer {
         // No cloud shadow (all zeros) for the passes that draw it or run before it.
         let no_cs = make_tex(d, "no cloud shadow", 1, 1, 1, 1, CS_FMT, rt).create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let arr = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let shadow_res = if mali { 512 } else { SHADOW_RES };
+        let shadow_res = shadow_cap;
         let (shadow_all, shadow) = make_shadow(d, shadow_res);
         let dummy_depth = arr(&make_tex(d, "dummy depth", 1, 1, 1, 1, DEPTH, rt));
         let vol3 = |label: &str, n: [u32; 3]| {
@@ -1918,7 +2020,7 @@ impl Renderer {
         let wave = upload_mips(d, &queue, "wave", 256, wgpu::TextureFormat::Rgba8Unorm, 4, &crate::sources::mip_chain(wave_texture(), 256, 4));
         // Ground materials at quarter side on Mali (9 MiB, not 36): the
         // photo scans are 512-wide, so they stay off on this profile.
-        let ground_mats = GroundMats::new(d, &queue, if mali { 256 } else { DET_N });
+        let ground_mats = GroundMats::new(d, &queue, det_side);
         wait_gpu(d, &lost, "ground materials")?;
         log::info!("renderer: ground materials completed");
         log::info!("renderer: noise, ocean, shore, wave and ground materials up");
@@ -1956,7 +2058,7 @@ impl Renderer {
             ],
         });
         // Coverage of the photorealistic 3D tiles, seen from above (tiles3d.rs).
-        let photo_mask_n = if mali { 512 } else { PHOTO_MASK };
+        let photo_mask_n = mask_side;
         let photo_mask = view(&make_tex(d, "photo mask", photo_mask_n, photo_mask_n, 1, 1, PHOTO_MASK_FMT, rt));
         log::info!("renderer: photo mask {photo_mask_n}x{photo_mask_n} ({} MB)", photo_mask_n as u64 * photo_mask_n as u64 * 8 / (1024 * 1024));
         let light_cover = make_tex(d, "light cover", COVER_N as u32, COVER_N as u32, 1, 1, wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
@@ -2083,7 +2185,39 @@ impl Renderer {
         let pl0 = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l0)], immediate_size: 0 });
 
         // ---- pipelines
+        // The two dummy pipelines every turned-off effect clones. An off
+        // effect's pipeline is never set in a pass (every draw site is
+        // gated on its profile flag, AO included via `ao_available`), so
+        // it needs no layout/format of its own — and creating 19 noop
+        // pipelines on the Mali profile (v1.0.17) was 19 driver pipeline
+        // creations for nothing, in the burst that lost the device.
+        let dummy_render = {
+            pipe_begin(&lost, "noop dummy")?;
+            log::info!("renderer: creating pipeline noop dummy (vs/fs)");
+            let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("noop dummy"),
+                layout: Some(&pl0),
+                vertex: wgpu::VertexState { module: &m_noop, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState { module: &m_noop, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: HDR, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+                multiview_mask: None,
+                cache: None,
+            });
+            pipe_up(d, &lost, "noop dummy")?;
+            p
+        };
+        let dummy_compute = {
+            pipe_begin(&lost, "noop dummy compute")?;
+            log::info!("renderer: creating pipeline noop dummy compute (cs)");
+            let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("noop dummy compute"), layout: Some(&pl0), module: &m_noop, entry_point: Some("cs"), compilation_options: Default::default(), cache: None });
+            pipe_up(d, &lost, "noop dummy compute")?;
+            p
+        };
+        let mut dummy_clones = 0usize;
         let full = |label: &str, layout: &wgpu::PipelineLayout, m: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| -> anyhow::Result<wgpu::RenderPipeline> {
+            pipe_begin(&lost, label)?;
             // Named before creation, not only after: if the driver dies
             // compiling this one, the field log's last line is the culprit.
             log::info!("renderer: creating pipeline {label} ({vs}/{fs})");
@@ -2111,15 +2245,15 @@ impl Renderer {
             layout: &l_csmix,
             entries: &[tex_res(0, &cs_all), wgpu::BindGroupEntry { binding: 1, resource: mix_ub.as_entire_binding() }],
         });
-        let m_csmix = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("csmix"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/csmix.wgsl").into()) });
+        let m_csmix = if prof.cloud_shadows { d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("csmix"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/csmix.wgsl").into()) }) } else { m_noop.clone() };
         let pl_csmix = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l_csmix)], immediate_size: 0 });
         let cshadow = CloudShadow {
-            p_in: full("cloud shadow", &pl0, if prof.cloud_shadows { &m_cloud } else { &m_noop }, if prof.cloud_shadows { "vs_full" } else { "vs" }, if prof.cloud_shadows { "fs_cshadow_in" } else { "fs" }, CS_FMT, None)?,
-            p_out: full("cloud shadow", &pl0, if prof.cloud_shadows { &m_cloud } else { &m_noop }, if prof.cloud_shadows { "vs_full" } else { "vs" }, if prof.cloud_shadows { "fs_cshadow_out" } else { "fs" }, CS_FMT, None)?,
+            p_in: if prof.cloud_shadows { full("cloud shadow", &pl0, &m_cloud, "vs_full", "fs_cshadow_in", CS_FMT, None)? } else { dummy_clones += 1; dummy_render.clone() },
+            p_out: if prof.cloud_shadows { full("cloud shadow", &pl0, &m_cloud, "vs_full", "fs_cshadow_out", CS_FMT, None)? } else { dummy_clones += 1; dummy_render.clone() },
             layers: cs_layers,
             p_mix: [
-                full("cloud shadow mix", &pl_csmix, if prof.cloud_shadows { &m_csmix } else { &m_noop }, "vs_full", if prof.cloud_shadows { "fs_in" } else { "fs" }, CS_FMT, None)?,
-                full("cloud shadow mix", &pl_csmix, if prof.cloud_shadows { &m_csmix } else { &m_noop }, "vs_full", if prof.cloud_shadows { "fs_out" } else { "fs" }, CS_FMT, None)?,
+                if prof.cloud_shadows { full("cloud shadow mix", &pl_csmix, &m_csmix, "vs_full", "fs_in", CS_FMT, None)? } else { dummy_clones += 1; dummy_render.clone() },
+                if prof.cloud_shadows { full("cloud shadow mix", &pl_csmix, &m_csmix, "vs_full", "fs_out", CS_FMT, None)? } else { dummy_clones += 1; dummy_render.clone() },
             ],
             bg_mix,
             mix_ub,
@@ -2136,20 +2270,25 @@ impl Renderer {
             sun_v: glam::DVec3::ZERO,
             mix: ([0; 8], 1.0),
         };
+        present_clear(&surface, &device, &queue, "sky and cloud-shadow pipelines up");
         let p_composite = full("composite", &pl(&l_composite), &m_comp, "vs_full", "fs", HDR, None)?;
-        let p_gtao = full("gtao", &pl(&l_ao), if prof.ao { &m_ao } else { &m_noop }, "vs_full", if prof.ao { "fs_gtao" } else { "fs" }, AMB, None)?;
-        let p_ao_blur = full("ao blur", &pl(&l_ao), if prof.ao { &m_ao } else { &m_noop }, "vs_full", if prof.ao { "fs_blur" } else { "fs" }, AMB, None)?;
-        let p_cloud = {
-            let on = prof.clouds;
+        let p_gtao = if prof.ao { full("gtao", &pl(&l_ao), &m_ao, "vs_full", "fs_gtao", AMB, None)? } else { dummy_clones += 1; dummy_render.clone() };
+        let p_ao_blur = if prof.ao { full("ao blur", &pl(&l_ao), &m_ao, "vs_full", "fs_blur", AMB, None)? } else { dummy_clones += 1; dummy_render.clone() };
+        let p_cloud = if !prof.clouds {
+            dummy_clones += 1;
+            dummy_render.clone()
+        } else {
+            pipe_begin(&lost, "cloud")?;
+            log::info!("renderer: creating pipeline cloud (vs_full/fs)");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("cloud"),
                 layout: Some(&pl(&l_cloud)),
-                vertex: wgpu::VertexState { module: if on { &m_cloud } else { &m_noop }, entry_point: Some(if on { "vs_full" } else { "vs" }), compilation_options: Default::default(), buffers: &[] },
+                vertex: wgpu::VertexState { module: &m_cloud, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
-                    module: if on { &m_cloud } else { &m_noop },
+                    module: &m_cloud,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format: HDR, blend: None, write_mask: wgpu::ColorWrites::ALL }), Some(wgpu::ColorTargetState { format: CLOUD_DIST, blend: None, write_mask: wgpu::ColorWrites::ALL })],
@@ -2160,43 +2299,60 @@ impl Renderer {
             pipe_up(d, &lost, "cloud")?;
             p
         };
-        let p_cloud_temporal = full("cloud temporal", &pl(&l_cloud_temporal), if prof.clouds { &m_cloud } else { &m_noop }, "vs_full", if prof.clouds { "fs_temporal" } else { "fs" }, HDR, None)?;
+        let p_cloud_temporal = if prof.clouds { full("cloud temporal", &pl(&l_cloud_temporal), &m_cloud, "vs_full", "fs_temporal", HDR, None)? } else { dummy_clones += 1; dummy_render.clone() };
         let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
-        let p_cloud_apply = full("cloud apply", &pl(&l_cloud_apply), if prof.clouds { &m_cloud } else { &m_noop }, "vs_full", if prof.clouds { "fs_apply" } else { "fs" }, HDR, Some(wgpu::BlendState { color: over, alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add } }))?;
-        let p_taa = full("taa", &pl(&l_post), if prof.taa { &m_taa } else { &m_noop }, "vs_full", if prof.taa { "fs_taa" } else { "fs" }, HDR, None)?;
+        let p_cloud_apply = if prof.clouds { full("cloud apply", &pl(&l_cloud_apply), &m_cloud, "vs_full", "fs_apply", HDR, Some(wgpu::BlendState { color: over, alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add } }))? } else { dummy_clones += 1; dummy_render.clone() };
+        let p_taa = if prof.taa { full("taa", &pl(&l_post), &m_taa, "vs_full", "fs_taa", HDR, None)? } else { dummy_clones += 1; dummy_render.clone() };
         let p_down = full("down", &pl(&l_post), &m_post, "vs_full", "fs_down", HDR, None)?;
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let p_up = full("up", &pl(&l_post), &m_post, "vs_full", "fs_up", HDR, Some(wgpu::BlendState { color: add, alpha: add }))?;
         let p_final = full("final", &pl(&l_post), &m_post, "vs_full", "fs_final", wgpu::TextureFormat::Rgba8Unorm, None)?;
-        let p_final_taa = full("final taa", &pl(&l_post), if prof.taa { &m_post } else { &m_noop }, "vs_full", if prof.taa { "fs_final_taa" } else { "fs" }, wgpu::TextureFormat::Rgba8Unorm, None)?;
+        let p_final_taa = if prof.taa { full("final taa", &pl(&l_post), &m_post, "vs_full", "fs_final_taa", wgpu::TextureFormat::Rgba8Unorm, None)? } else { dummy_clones += 1; dummy_render.clone() };
         let invert = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::OneMinusDst, dst_factor: wgpu::BlendFactor::OneMinusSrc, operation: wgpu::BlendOperation::Add };
-        let p_logo = full("logo", &pl(&l_post), if prof.logo { &m_post } else { &m_noop }, "vs_full", if prof.logo { "fs_logo" } else { "fs" }, wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::BlendState { color: invert, alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add } }))?;
+        let p_logo = if prof.logo { full("logo", &pl(&l_post), &m_post, "vs_full", "fs_logo", wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::BlendState { color: invert, alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add } }))? } else { dummy_clones += 1; dummy_render.clone() };
         let p_blit = full("blit", &pl(&l_post), &m_post, "vs_full", if config.format.is_srgb() { "fs_blit_srgb" } else { "fs_blit" }, config.format, None)?;
         let pm = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-        let p_particles = {
+        let p_particles = if !prof.fx {
+            dummy_clones += 1;
+            dummy_render.clone()
+        } else {
+            pipe_begin(&lost, "particles")?;
+            log::info!("renderer: creating pipeline particles (vs/fs)");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("particles"),
                 layout: Some(&pl(&l_pdraw)),
-                vertex: wgpu::VertexState { module: if prof.fx { &m_pdraw } else { &m_noop }, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                vertex: wgpu::VertexState { module: &m_pdraw, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState { module: if prof.fx { &m_pdraw } else { &m_noop }, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: HDR, blend: Some(wgpu::BlendState { color: pm, alpha: pm }), write_mask: wgpu::ColorWrites::ALL })] }),
+                fragment: Some(wgpu::FragmentState { module: &m_pdraw, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: HDR, blend: Some(wgpu::BlendState { color: pm, alpha: pm }), write_mask: wgpu::ColorWrites::ALL })] }),
                 multiview_mask: None,
                 cache: None,
             });
             pipe_up(d, &lost, "particles")?;
             p
         };
-        let p_psim = {
-            let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("psim"), layout: Some(&pl(&l_psim)), module: if prof.fx { &m_psim } else { &m_noop }, entry_point: Some(if prof.fx { "main" } else { "cs" }), compilation_options: Default::default(), cache: None });
+        let p_psim = if !prof.fx {
+            dummy_clones += 1;
+            dummy_compute.clone()
+        } else {
+            pipe_begin(&lost, "psim")?;
+            log::info!("renderer: creating pipeline psim (main)");
+            let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("psim"), layout: Some(&pl(&l_psim)), module: &m_psim, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
             pipe_up(d, &lost, "psim")?;
             p
         };
         let (pl_va, pl_vb) = (pl(&l_vol_a), pl(&l_vol_b));
         let mut vol_pipes = Vec::with_capacity(5);
         for (e, l) in [("splat", &pl_va), ("blur_x", &pl_va), ("blur_y", &pl_va), ("blur_z", &pl_va), ("light", &pl_vb)] {
-            let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(l), module: if prof.fx { &m_vol } else { &m_noop }, entry_point: Some(if prof.fx { e } else { "cs" }), compilation_options: Default::default(), cache: None });
+            if !prof.fx {
+                dummy_clones += 1;
+                vol_pipes.push(dummy_compute.clone());
+                continue;
+            }
+            pipe_begin(&lost, e)?;
+            log::info!("renderer: creating pipeline {e} ({e})");
+            let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(l), module: &m_vol, entry_point: Some(e), compilation_options: Default::default(), cache: None });
             pipe_up(d, &lost, e)?;
             vol_pipes.push(p);
         }
@@ -2212,6 +2368,7 @@ impl Renderer {
         // (the 3D tiles: their ground then casts nothing, sparing the fill of
         // a whole layer of ground per cascade, and walls cast from the back).
         let geom = |label: &str, l1: Option<&wgpu::BindGroupLayout>, m: &wgpu::ShaderModule, buffers: &[Option<wgpu::VertexBufferLayout>], mode: u8| -> anyhow::Result<wgpu::RenderPipeline> {
+            pipe_begin(&lost, label)?;
             log::info!("renderer: creating pipeline {label} (geom mode {mode})");
             let shadow = mode == 1 || mode == 4 || mode == 10 || mode == 12 || mode == 13;
             let groups = [Some(&l0), l1, Some(&l_casc)];
@@ -2307,6 +2464,8 @@ impl Renderer {
         let p_photo_shadow_fast = geom("photo shadow fast", Some(&l_photo), &m_photo, &[vb(24, false, &A_PHOTO)], 12)?;
         // The coverage mask: the same tiles from above, 1 wherever they are.
         let p_photo_mask = {
+            pipe_begin(&lost, "photo mask")?;
+            log::info!("renderer: creating pipeline photo mask");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("photo mask"),
             layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l0), Some(&l_photo), Some(&l_casc)], immediate_size: 0 })),
@@ -2323,6 +2482,8 @@ impl Renderer {
         };
         // Our water into the same mask (green): where the mesh gives way to it.
         let p_water_top = {
+            pipe_begin(&lost, "water top")?;
+            log::info!("renderer: creating pipeline water top");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("water top"),
             layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l0), Some(&l_tile), Some(&l_casc)], immediate_size: 0 })),
@@ -2340,6 +2501,8 @@ impl Renderer {
         // Where there is ground at all, into the shore mask (red; our water
         // goes into its green with `p_water_top`).
         let p_shore_cover = {
+            pipe_begin(&lost, "shore cover")?;
+            log::info!("renderer: creating pipeline shore cover");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shore cover"),
             layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l0), Some(&l_tile), Some(&l_casc)], immediate_size: 0 })),
@@ -2358,6 +2521,8 @@ impl Renderer {
         // alpha): the light they would throw on the mesh at night.
         let max = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
         let p_lamp_top = {
+            pipe_begin(&lost, "lamp top")?;
+            log::info!("renderer: creating pipeline lamp top");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("lamp top"),
             layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l0), Some(&l_tileu), Some(&l_casc)], immediate_size: 0 })),
@@ -2374,13 +2539,28 @@ impl Renderer {
         };
         let p_build_shadow = geom("build shadow", Some(&l_build), &m_build, &[vb(40, false, &A_BUILD)], 1)?;
         const A_PART: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4];
+        present_clear(&surface, &device, &queue, "terrain/build/photo pipelines up");
         let p_obj = geom("obj", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 0)?;
-        let p_obj_shadow = geom("obj shadow", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 4)?;
-        let p_obj_solid = geom("obj solid", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 5)?;
-        let p_obj_shadow_solid = geom("obj shadow solid", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 1)?;
+        // Variants off (a retry after the driver was lost at `obj`): dummy
+        // clones, draws gated on `obj_variants_on` in render().
+        let (p_obj_shadow, p_obj_solid, p_obj_shadow_solid) = if prof.obj_variants {
+            (
+                geom("obj shadow", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 4)?,
+                geom("obj solid", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 5)?,
+                geom("obj shadow solid", Some(&l_obj), &m_obj, &[vb(64, false, &A_PART)], 1)?,
+            )
+        } else {
+            dummy_clones += 3;
+            (dummy_render.clone(), dummy_render.clone(), dummy_render.clone())
+        };
         // Glass and the propeller blur: blended over the finished, lit scene,
         // tested against the resolved depth.
-        let p_glass = {
+        let p_glass = if !prof.obj_variants {
+            dummy_clones += 1;
+            dummy_render.clone()
+        } else {
+            pipe_begin(&lost, "glass")?;
+            log::info!("renderer: creating pipeline glass (vs/fs_glass)");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("glass"),
             layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l0), Some(&l_obj), Some(&l_glass)], immediate_size: 0 })),
@@ -2412,6 +2592,8 @@ impl Renderer {
         let p_field = geom("airfield", Some(&l_tileu), &m_field, &[vb(56, false, &A_AIR)], 2)?;
         const A_LIGHT: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Unorm8x4, 5 => Uint8x4];
         let p_lights = {
+            pipe_begin(&lost, "lights")?;
+            log::info!("renderer: creating pipeline lights");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("lights"),
             layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l0), Some(&l_tileu)], immediate_size: 0 })),
@@ -2448,6 +2630,8 @@ impl Renderer {
         let p_inst = geom("inst", None, &m_inst, &[vb(40, false, &A_MESH), vb(80, true, &A_INST)], 0)?;
         let p_inst_shadow = geom("inst shadow", None, &m_inst, &[vb(40, false, &A_MESH), vb(80, true, &A_INST)], 1)?;
         let p_dres = {
+            pipe_begin(&lost, "depth resolve")?;
+            log::info!("renderer: creating pipeline depth resolve");
             let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("depth resolve"),
             layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&l_dres)], immediate_size: 0 })),
@@ -2462,7 +2646,11 @@ impl Renderer {
             pipe_up(d, &lost, "depth resolve")?;
             p
         };
-        log::info!("renderer: pipelines built");
+        log::info!(
+            "renderer: pipelines built ({} created this process, {} dummy clones for turned-off effects this attempt)",
+            PIPE_CREATED.load(std::sync::atomic::Ordering::Relaxed),
+            dummy_clones
+        );
         check_scope(d, "pipelines", scope).await?;
         present_clear(&surface, &device, &queue, "pipelines up");
         let scope = push_scope(d);
@@ -2555,7 +2743,7 @@ impl Renderer {
         Ok(Self {
             ground_mats,
             casc_ub, bg_casc, bg_tileu, l_dres, l_ao, p_gtao, p_ao_blur, p_dres, p_road, p_field, p_lights, dyn_lights, p_tree, p_tree_near, imp, p_tree_shadow, p_tree_shadow_fixed, p_card, near_buf, p_inst, p_inst_shadow, inst_buf, fall_buf, tree_lib: None, inst_lib: None,
-            globals_ub, bg0, bg0_pre, bg0_shadow, lut_sky, shadow, shadow_res, bg0_src, scale: s, ao: prof.ao, taa_on: prof.taa, clouds_on: prof.clouds, cloud_shadows_on: prof.cloud_shadows, fx_on: prof.fx, cloud_step: 1.0, l_tile, l_build, l_composite, l_cloud, l_cloud_apply, l_cloud_temporal, l_post, l_pdraw, l_glass,
+            globals_ub, bg0, bg0_pre, bg0_shadow, lut_sky, shadow, shadow_res, bg0_src, scale: s, ao: prof.ao, taa_on: prof.taa, clouds_on: prof.clouds, cloud_shadows_on: prof.cloud_shadows, fx_on: prof.fx, ao_available: prof.ao, obj_variants_on: prof.obj_variants, cloud_step: 1.0, l_tile, l_build, l_composite, l_cloud, l_cloud_apply, l_cloud_temporal, l_post, l_pdraw, l_glass,
             tile_ub, l_photo, photo_ub, p_photo, p_photo_mask, p_photo_shadow, p_photo_shadow_fast, l_skin, p_skin, skin_slots, p_water_top, p_lamp_top, photo_mask, photo_mask_dirty: true, light_cover, light_cover_view, glow_tex, build_ub, obj_ub, bg_obj, l_obj, paint_ub, tile_ibuf, tile_nidx,
             p_sky, p_terrain, p_terrain_tess, p_terrain_cells, tess_ibuf, tess_nidx, cell_ibuf, p_build, p_build_whole, p_build_shadow, p_obj, p_obj_shadow, p_obj_solid, p_obj_shadow_solid, p_glass, p_composite, p_cloud, p_cloud_apply, p_cloud_temporal, p_particles, p_taa, p_psim, p_down, p_up, p_final, p_final_taa, p_blit, p_logo,
             psim_ub, pbuf, bg_psim, phead: 0, p_vol, bg_vol_a, bg_vol_b, vol_acc, fluid, fluid_t, ocean, shore, p_shore_cover, smoke_until: 0.0, parts_until: 0.0, now: 0.0, black, targets, cloud_flip: 0, cloud_hist_ok: false, cshadow, lut_bake, lut_haze: 1.0, taa_flip: 0, taa_hist_ok: false, meshes: Vec::new(), egui, logo_font: crate::logo::find_font(), logo_key: None, surface, config, queue, device, stats: [0.0; 4], headless: false, integrated, mali, logo_on: prof.logo, pending_bake: None,
@@ -2660,7 +2848,7 @@ impl Renderer {
         self.taa_hist_ok = false;
         self.logo_key = None;
         let (w, h) = self.render_size();
-        let prof = StartupProfile { scale: self.scale, clouds: self.clouds_on, cloud_shadows: self.cloud_shadows_on, fx: self.fx_on, ao: self.ao, taa: self.taa_on, logo: self.logo_on };
+        let prof = StartupProfile { scale: self.scale, clouds: self.clouds_on, cloud_shadows: self.cloud_shadows_on, fx: self.fx_on, ao: self.ao && self.ao_available, taa: self.taa_on, logo: self.logo_on, tier: 0, obj_variants: self.obj_variants_on };
         self.targets = Self::make_targets(&self.device, &self.config, (w, h), &self.l_dres, &self.l_ao, &self.l_composite, &self.l_cloud, &self.l_cloud_apply, &self.l_cloud_temporal, &self.l_post, &self.l_pdraw, &self.l_glass, &self.psim_ub, &self.pbuf, &self.black, &prof);
         self.fluid_t = self.fluid.draw_targets(&self.device, &self.targets.depth, w, h);
     }
@@ -3367,7 +3555,7 @@ impl Renderer {
             }
             let mut cur: Option<bool> = None;
             for (i, o) in f.objs.iter().take(n_objs).enumerate() {
-                if o.glass || if shadow { o.cast & bit == 0 } else { false } {
+                if o.glass || if shadow { o.cast & bit == 0 || !self.obj_variants_on } else { false } {
                     continue;
                 }
                 if cur != Some(o.cut) {
@@ -3375,7 +3563,8 @@ impl Renderer {
                         (true, true) => &self.p_obj_shadow,
                         (true, false) => &self.p_obj_shadow_solid,
                         (false, true) => &self.p_obj,
-                        (false, false) => &self.p_obj_solid,
+                        (false, false) if self.obj_variants_on => &self.p_obj_solid,
+                        (false, false) => &self.p_obj,
                     });
                     cur = Some(o.cut);
                 }
@@ -3517,7 +3706,7 @@ impl Renderer {
         {
             // The aircraft's own fine shadow map.
             let mut rp = enc.begin_render_pass(&pass_desc(&[], Some(depth_att(&self.shadow[PLANE_LAYER], 1.0))));
-            if f.g.pshadow[3] > 0.0 {
+            if self.obj_variants_on && f.g.pshadow[3] > 0.0 {
                 let r = self.plane_shadow_res() as f32;
                 rp.set_viewport(0.0, 0.0, r, r, 0.0, 1.0);
                 rp.set_bind_group(0, &self.bg0_pre, &[]);
@@ -3618,7 +3807,7 @@ impl Renderer {
             rp.set_bind_group(1, bg1, &[]);
             rp.draw(0..3, 0..1);
         };
-        if self.ao {
+        if self.ao && self.ao_available {
             full(&mut enc, &t.ao_raw, true, &self.p_gtao, &t.bg_gtao);
             full(&mut enc, &t.ao, true, &self.p_ao_blur, &t.bg_ao_blur);
         } else {
@@ -3690,7 +3879,7 @@ impl Renderer {
             rp.set_bind_group(1, &ft.bg_up, &[]);
             rp.draw(0..3, 0..1);
         }
-        if f.objs.iter().take(n_objs).any(|o| o.glass) {
+        if self.obj_variants_on && f.objs.iter().take(n_objs).any(|o| o.glass) {
             // The windows bend what is seen through them, so they read the
             // scene from a copy. The depth stays read-only: it is sampled too.
             let (w, h) = (t.hdr_tex.width(), t.hdr_tex.height());
@@ -3809,5 +3998,32 @@ fn pass_desc<'a>(colors: &'a [Option<wgpu::RenderPassColorAttachment<'a>>], dept
 impl Drop for Renderer {
     fn drop(&mut self) {
         self.fluid.shutdown(&self.device);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    /// The v1.0.17 Lenovo log: device lost creating `obj`. That loss must
+    /// map to a feature the retry ladder can actually cut, or the next
+    /// attempt recompiles the same four variants on a degraded driver.
+    #[test]
+    fn obj_loss_cuts_obj_variants() {
+        for label in ["obj", "obj shadow", "obj solid", "obj shadow solid", "glass"] {
+            *LOST_PIPELINE.lock().unwrap() = Some(label.to_string());
+            assert_eq!(lost_feature(), Some("obj variants"), "{label}");
+        }
+        *LOST_PIPELINE.lock().unwrap() = Some("terrain".to_string());
+        assert_eq!(lost_feature(), None);
+        *LOST_PIPELINE.lock().unwrap() = None;
+        assert_eq!(lost_feature(), None);
+    }
+
+    #[test]
+    fn full_profile_starts_at_tier_zero_with_variants() {
+        let p = StartupProfile::full(0.5);
+        assert_eq!(p.tier, 0);
+        assert!(p.obj_variants);
     }
 }
