@@ -62,7 +62,7 @@ jobs:
           OUT="$GITHUB_WORKSPACE" bash build-apk.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: FableFlight-1.0.16-apks
+          name: FableFlight-1.0.17-apks
           path: |
             FableFlightMobile-debug.apk
             FableFlightMobile-release.apk
@@ -70,8 +70,8 @@ jobs:
       - name: Publish release with the APKs
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.16-mali
-          name: "Fable Flight v1.0.16 - correctifs Mali (memoire reduite, journal visible, premier present tot)"
+          tag_name: v1.0.17-mali
+          name: "Fable Flight v1.0.17 - correctif demarrage Mali (entry point noop vs_full manquant)"
           files: |
             FableFlightMobile-debug.apk
             FableFlightMobile-release.apk
